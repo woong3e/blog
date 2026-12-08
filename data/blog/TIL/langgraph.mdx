@@ -1,0 +1,704 @@
+---
+title: langgraph
+date: '2026-12-02'
+tags: ['TIL', 'python', 'langchain', 'langgraph', 'rag']
+draft: false
+summary: LangGraph의 State·Node·Edge로 작업을 연결하고, 노드의 부분 갱신이 공유 상태에 반영되는 과정을 stream으로 확인했다. 리듀서로 값을 누적하고, 조건 엣지로 질문에 따라 RAG 경로와 일반 답변 경로를 나누는 라우터를 만들었다.
+---
+
+[소스코드: Update 12_ai-agent/08_langgraph lecture materials](https://github.com/woong3e/sesac_lecture/commit/aa67c668460ed9d23015d23efc6a47bc271619e7)
+
+# 🍀 2026-12-02 / langgraph
+
+LangGraph는 작업 함수(노드)와 그 사이의 이동(엣지)을 그래프로 정의하고, 하나의 공유 상태(State)를 넘기며 실행하는 라이브러리다. 이 글은 고정된 순서의 그래프에서 시작해, 상태가 갱신되는 규칙(리듀서)과 상태에 따라 다음 작업을 고르는 조건 분기, 그리고 질문을 RAG 경로와 일반 경로로 나누는 라우터까지 정리한다.
+
+## ☘️ 먼저 설명해보세요
+
+아래 질문을 자신의 말로 설명해보자. 설명할 수 있는 내용은 넘어가고, 막히는 내용은 `답 확인`으로 이동해 복습한다.
+
+1. `StateGraph`에서 State, Node, Edge는 각각 무엇이고, `compile()`과 `invoke()`는 어떤 순서로 무엇을 하나요? → [답 확인](#️-statenodeedge로-그래프-만들기)
+2. 같은 두 함수를 LangChain 체인으로 연결할 때와 LangGraph로 연결할 때, 노드가 일부 키만 반환하면 각각 어떤 처리가 필요한가요? → [답 확인](#️-statenodeedge로-그래프-만들기)
+3. 노드가 일부 키만 반환하면 나머지 상태는 어떻게 되나요? `stream_mode="values"`와 `"updates"`는 무엇을 돌려주는지 비교해보세요. → [답 확인](#️-부분-갱신과-stream으로-상태-변화-보기)
+4. 리듀서가 없는 리스트 키와 `Annotated[list[str], operator.add]`로 선언한 키는 노드가 새 리스트를 반환했을 때 결과가 어떻게 다른가요? 리듀서가 있는데 노드가 기존 값까지 합쳐 반환하면 어떤 일이 생기나요? → [답 확인](#️-리듀서로-값-누적하기)
+5. `add_conditional_edges()`에 넘기는 경로 함수는 노드와 무엇이 다른가요? 이 함수가 반환하는 값은 어떻게 쓰이나요? → [답 확인](#️-조건-엣지로-다음-노드-고르기)
+6. 질문 라우터에서 일반 질문은 왜 검색과 임베딩 호출 없이 끝나나요? 상태의 `route` 값과 실제 다음 노드 이름은 어떻게 연결되나요? → [답 확인](#️-질문-라우터-rag-경로와-일반-경로)
+
+## ☘️ State·Node·Edge로 그래프 만들기
+
+**세 가지 구성 요소**
+
+- **State**: 노드 사이에 전달되는 작업 데이터다. LangGraph에서는 보통 `TypedDict`로 어떤 키와 값 타입을 가진 딕셔너리인지 선언한다. `TypedDict`는 타입 힌트일 뿐이라 Pydantic 모델처럼 실행 중에 값을 검증하지는 않는다.
+- **Node**: 현재 상태를 인자로 받아, 바꾸고 싶은 키만 담은 딕셔너리를 반환하는 함수다. 반환한 딕셔너리를 **부분 갱신**이라고 한다.
+- **Edge**: 노드 사이의 이동이다. `START`와 `END`는 그래프의 시작 지점과 종료 지점을 나타내는 특별한 이름이다.
+
+`StateGraph(상태 타입)`으로 빈 설계도를 만들고, `add_node(이름, 함수)`로 노드를, `add_edge(출발, 도착)`으로 실행 순서를 등록한다. `compile()`은 이 설계도를 실행할 수 있는 그래프 객체로 만든다. 실제 실행은 `invoke(초기 상태)`를 호출할 때 시작된다.
+
+**같은 작업을 체인과 그래프로 연결하기**
+
+아래 코드는 질문에 맞는 근거 문장을 고르는 `retrieve`와, 질문과 근거를 합쳐 답변 문자열을 만드는 `generate`를 LangChain 체인과 LangGraph 그래프로 각각 연결한다. LLM을 호출하지 않고 미리 정한 문장을 사용하므로 연결 방식만 비교할 수 있다.
+
+```python
+from typing import TypedDict
+from langchain_core.runnables import RunnableLambda
+from langgraph.graph import START, END, StateGraph
+
+
+class LessonState(TypedDict):
+    """Chain과 Graph가 공통으로 전달하는 여행 작업 데이터"""
+
+    question: str
+    context: str
+    answer: str
+    path: list[str]  # 실행된 노드 이름을 순서대로 기록
+
+
+# 검색 역할 노드
+def retrieve(state: LessonState) -> dict:
+    if "무료" in state["question"] or "산책" in state["question"]:
+        context = "석촌호수는 무료 야외 산책 장소입니다."
+    else:
+        context = ("롯데월드 아쿠아리움은 실내 장소이고 "
+                   "성인 기준 입장료는 35,000원입니다.")
+    return {"context": context, "path": state["path"] + ["retrieve"]}
+
+
+# 답변 생성 역할 노드
+def generate(state: LessonState) -> dict:
+    answer = f"여행 질문: {state['question']}\n검색 근거: {state['context']}"
+    return {"answer": answer, "path": state["path"] + ["generate"]}
+
+
+# 체인용: 원래 상태와 부분 반환을 직접 합쳐야 다음 단계가 전체 상태를 받는다
+def retrieve_chain_step(state: LessonState) -> LessonState:
+    return {**state, **retrieve(state)}
+
+
+def generate_chain_step(state: LessonState) -> LessonState:
+    return {**state, **generate(state)}
+
+
+def build_langchain():
+    return RunnableLambda(retrieve_chain_step) | RunnableLambda(generate_chain_step)
+
+
+def build_graph():
+    builder = StateGraph(LessonState)  # 어떤 모양의 상태를 공유할지 정한 빈 설계도
+    builder.add_node("retrieve", retrieve)
+    builder.add_node("generate", generate)
+    builder.add_edge(START, "retrieve")
+    builder.add_edge("retrieve", "generate")
+    builder.add_edge("generate", END)
+    return builder.compile()
+
+
+comparison_chain = build_langchain()
+comparison_graph = build_graph()
+
+question = "비 오는 날 송파에서 갈만한 실내 장소는?"
+initial = {"question": question, "context": "", "answer": "", "path": []}
+
+chain_result = comparison_chain.invoke(initial)
+graph_result = comparison_graph.invoke(initial)
+
+print(chain_result)
+print(graph_result)
+```
+
+그래프의 실행 흐름은 다음과 같다.
+
+```text
+START → retrieve → generate → END
+```
+
+로컬에서 Python 3.12, langgraph 1.2.24, langchain-core 1.8.4로 실행한 결과다. 노트북에 저장된 실행 결과와 같다.
+
+```text
+{'question': '비 오는 날 송파에서 갈만한 실내 장소는?', 'context': '롯데월드 아쿠아리움은 실내 장소이고 성인 기준 입장료는 35,000원입니다.', 'answer': '여행 질문: 비 오는 날 송파에서 갈만한 실내 장소는?\n검색 근거: 롯데월드 아쿠아리움은 실내 장소이고 성인 기준 입장료는 35,000원입니다.', 'path': ['retrieve', 'generate']}
+{'question': '비 오는 날 송파에서 갈만한 실내 장소는?', 'context': '롯데월드 아쿠아리움은 실내 장소이고 성인 기준 입장료는 35,000원입니다.', 'answer': '여행 질문: 비 오는 날 송파에서 갈만한 실내 장소는?\n검색 근거: 롯데월드 아쿠아리움은 실내 장소이고 성인 기준 입장료는 35,000원입니다.', 'path': ['retrieve', 'generate']}
+```
+
+질문에 "무료"나 "산책"이 없으므로 `retrieve`는 아쿠아리움 문장을 고른다. 두 결과는 같지만 연결 방식이 다르다.
+
+- **체인**: `retrieve`는 `context`와 `path`만 반환한다. 다음 Runnable은 앞 단계의 반환값만 받으므로, `{**state, **retrieve(state)}`처럼 원래 상태와 부분 반환을 직접 합쳐야 `generate`가 `question`을 읽을 수 있다. `**`는 딕셔너리를 펼치는 문법으로, 뒤에 오는 딕셔너리의 같은 키가 앞의 값을 덮어쓴다.
+- **그래프**: 노드가 부분 갱신만 반환해도 그래프 실행기가 그 값을 공유 상태에 반영하고, 다음 노드에는 반영된 전체 상태를 넘긴다. 합치는 코드를 노드마다 작성하지 않아도 된다.
+
+`f"{state["question"]}"`처럼 f-string 안에서 바깥과 같은 따옴표를 쓰는 문법은 Python 3.12부터 허용된다. 이 글의 예제는 이전 버전에서도 실행되도록 안쪽에 작은따옴표를 사용했다.
+
+## ☘️ 부분 갱신과 stream으로 상태 변화 보기
+
+**노드는 상태를 직접 바꾸지 않는다**
+
+입장료를 계산하는 예제로 부분 갱신을 확인한다. `calculate_total`은 인원 × 1인 가격으로 총액을 계산하고, `make_message`는 그 총액을 읽어 안내 문장을 만든다. 각 노드는 자신이 바꾼 키만 반환한다.
+
+아래는 노트북 코드에서 `calculate_total`의 `path` 처리를 고친 버전이다. 무엇을 고쳤는지는 예제 뒤의 주의점에서 설명한다.
+
+```python
+from typing import TypedDict
+from langgraph.graph import START, END, StateGraph
+
+
+class TripState(TypedDict):
+    place: str
+    travelers: int
+    ticket_price: int
+    total_price: int
+    message: str
+    path: list[str]
+
+
+def calculate_total(state: TripState) -> dict:
+    total = state["travelers"] * state["ticket_price"]
+    return {"total_price": total, "path": state["path"] + ["calculate_total"]}
+
+
+def make_message(state: TripState) -> dict:
+    message = (
+        f"{state['place']} 여행자 {state['travelers']}명의 예상 입장료는 "
+        f"{state['total_price']:,}원 입니다."
+    )
+    return {"message": message, "path": state["path"] + ["make_message"]}
+
+
+def build_graph():
+    builder = StateGraph(TripState)
+    builder.add_node("calculate_total", calculate_total)
+    builder.add_node("make_message", make_message)
+    builder.add_edge(START, "calculate_total")
+    builder.add_edge("calculate_total", "make_message")
+    builder.add_edge("make_message", END)
+    return builder.compile()
+
+
+trip_graph = build_graph()
+
+trip_initial = {"place": "서울스카이",
+                "travelers": 2,
+                "ticket_price": 31000,
+                "total_price": 0,
+                "message": "",
+                "path": []}
+
+# 1) 노드 함수만 단독으로 호출
+print("노드 반환", calculate_total(trip_initial))
+
+# 2) 그래프를 stream으로 실행하며 단계별 전체 상태 관찰
+trip_states = []
+for snapshot in trip_graph.stream(trip_initial, stream_mode="values"):
+    trip_states.append(snapshot)
+    print(snapshot)
+trip_result = trip_states[-1]  # 마지막 항목이 최종 상태
+
+print("원래 입력의 총액:", trip_initial["total_price"])
+print("결과 총액:", trip_result["total_price"])
+
+# 3) 다른 입력으로 새로 실행
+for place, travelers, price in [("아쿠아리움", 1, 35000), ("석촌호수", 4, 0)]:
+    case = {"place": place, "travelers": travelers, "ticket_price": price,
+            "total_price": 0, "message": "", "path": []}
+    print(trip_graph.invoke(case)["message"])
+```
+
+로컬에서 실행한 결과다.
+
+```text
+노드 반환 {'total_price': 62000, 'path': ['calculate_total']}
+{'place': '서울스카이', 'travelers': 2, 'ticket_price': 31000, 'total_price': 0, 'message': '', 'path': []}
+{'place': '서울스카이', 'travelers': 2, 'ticket_price': 31000, 'total_price': 62000, 'message': '', 'path': ['calculate_total']}
+{'place': '서울스카이', 'travelers': 2, 'ticket_price': 31000, 'total_price': 62000, 'message': '서울스카이 여행자 2명의 예상 입장료는 62,000원 입니다.', 'path': ['calculate_total', 'make_message']}
+원래 입력의 총액: 0
+결과 총액: 62000
+아쿠아리움 여행자 1명의 예상 입장료는 35,000원 입니다.
+석촌호수 여행자 4명의 예상 입장료는 0원 입니다.
+```
+
+- 노드를 단독으로 호출하면 `total_price`와 `path`만 있는 딕셔너리가 나온다. 이 값을 전체 상태에 반영하는 일은 그래프 실행기가 맡는다.
+- 그래프 실행 뒤에도 `trip_initial["total_price"]`는 0이다. 노드는 입력 딕셔너리를 수정하지 않고 새 값을 반환하며, 그래프는 별도의 상태에 결과를 쌓는다.
+- `make_message`는 `calculate_total`이 반영된 상태를 받으므로 `total_price`를 62000으로 읽는다. `:,`는 천 단위 쉼표 형식 지정으로, 상태의 정수 값 62000과 표시용 문자열 "62,000"은 별개다.
+- 반복문의 각 사례는 새 초기 상태로 실행한다. 앞 실행의 결과가 다음 실행으로 이어지지 않는다.
+
+**stream_mode: values와 updates**
+
+`invoke()`는 최종 상태만 돌려주고, `stream()`은 실행 중간 결과를 차례로 돌려준다. 무엇을 돌려줄지는 `stream_mode`로 정한다.
+
+| 값 | 돌려주는 것 |
+| --- | --- |
+| `"values"` | 각 단계가 끝난 시점의 전체 상태. 첫 항목은 초기 상태 |
+| `"updates"` | `{노드 이름: 그 노드의 부분 갱신}`. 초기 상태는 나오지 않음 |
+
+LLM 응답을 토큰 조각으로 받는 스트리밍과는 다른 개념이다. `StateGraph`를 컴파일한 그래프는 `stream_mode`를 지정하지 않으면 `"updates"`로 동작한다. 위 예제에 아래 코드를 추가해 로컬에서 확인했다.
+
+```python
+for chunk in trip_graph.stream(trip_initial):
+    print(chunk)
+```
+
+```text
+{'calculate_total': {'total_price': 62000, 'path': ['calculate_total']}}
+{'make_message': {'message': '서울스카이 여행자 2명의 예상 입장료는 62,000원 입니다.', 'path': ['calculate_total', 'make_message']}}
+```
+
+**주의: 노트북 코드의 path 갱신**
+
+노트북의 `calculate_total`은 `path`를 다음처럼 반환한다.
+
+```python
+def calculate_total(state: TripState) -> dict:
+    total = state["travelers"] * state["ticket_price"]
+    return {"total_price": total, "path": ["calculate_total"]}
+```
+
+리듀서가 없는 키는 반환값으로 **교체**되므로, 이 코드는 기존 `path`를 버리고 `["calculate_total"]`로 덮어쓴다. 노트북에서는 첫 노드이고 초기 `path`가 빈 리스트라 결과가 우연히 맞았다. 초기 `path`에 값이 있거나 이 노드가 중간에 놓이면 앞의 기록이 사라진다. `make_message`처럼 `state["path"] + ["calculate_total"]`로 반환하거나, 다음 섹션의 리듀서로 `path`를 선언하면 해결된다.
+
+## ☘️ 리듀서로 값 누적하기
+
+**리듀서란**
+
+리듀서(reducer)는 상태의 기존 값과 노드가 반환한 새 값을 어떻게 합칠지 정하는 규칙이다. 리듀서를 지정하지 않은 키는 새 값으로 교체된다. 리듀서는 `typing.Annotated`로 지정한다. `Annotated[타입, 추가정보]`는 타입에 부가 정보를 붙이는 파이썬 표준 문법이고, LangGraph는 이 추가 정보를 합치기 규칙으로 읽는다. `operator.add`는 `a + b`를 함수로 만든 것으로, 리스트에 쓰면 두 리스트를 이어 붙인다.
+
+아래 예제는 세 조사 노드가 각각 메모 한 줄을 반환하고, `notes`에 누적하는 그래프다.
+
+```python
+import operator
+from typing import Annotated, TypedDict
+from langgraph.graph import START, END, StateGraph
+
+
+class ResearchState(TypedDict):
+    topic: str
+    # LangGraph가 operator.add를 읽어 기존 리스트 + 새 리스트로 합친다
+    notes: Annotated[list[str], operator.add]
+
+
+def find_destination(state: ResearchState) -> dict:
+    return {"notes": [f"관광지 조사: {state['topic']}의 실내 장소를 찾았습니다."]}
+
+
+def find_budget(state: ResearchState) -> dict:
+    return {"notes": [f"예산 조사: {state['topic']}의 입장료 정보를 찾았습니다."]}
+
+
+def find_meal(state: ResearchState) -> dict:
+    return {"notes": [f"식사 조사: {state['topic']}의 주변 식당 정보를 찾았습니다."]}
+
+
+def build_graph():
+    builder = StateGraph(ResearchState)
+    builder.add_node("destination", find_destination)
+    builder.add_node("budget", find_budget)
+    builder.add_node("meal", find_meal)
+    builder.add_edge(START, "destination")
+    builder.add_edge("destination", "budget")
+    builder.add_edge("budget", "meal")
+    builder.add_edge("meal", END)
+    return builder.compile()
+
+
+research_graph = build_graph()
+research_states = list(research_graph.stream({"topic": "청량리 여행", "notes": []}, stream_mode="values"))
+for state in research_states:
+    print(len(state["notes"]), state["notes"])
+```
+
+노트북에 저장된 실행 결과다. 로컬 실행 결과도 같다.
+
+```text
+0 []
+1 ['관광지 조사: 청량리 여행의 실내 장소를 찾았습니다.']
+2 ['관광지 조사: 청량리 여행의 실내 장소를 찾았습니다.', '예산 조사: 청량리 여행의 입장료 정보를 찾았습니다.']
+3 ['관광지 조사: 청량리 여행의 실내 장소를 찾았습니다.', '예산 조사: 청량리 여행의 입장료 정보를 찾았습니다.', '식사 조사: 청량리 여행의 주변 식당 정보를 찾았습니다.']
+```
+
+각 노드는 새 메모 한 줄만 반환했지만, 리듀서가 기존 `notes` 뒤에 이어 붙여 길이가 0 → 1 → 2 → 3으로 늘어난다.
+
+**리듀서가 없으면 교체된다**
+
+비교를 위해 설명용으로 만든 예제다. 위 코드에서 `notes`의 선언만 `list[str]`로 바꾸었다.
+
+```python
+from typing import TypedDict
+from langgraph.graph import START, END, StateGraph
+
+
+class ResearchState(TypedDict):
+    topic: str
+    notes: list[str]  # 리듀서 없음
+
+
+def find_destination(state: ResearchState) -> dict:
+    return {"notes": [f"관광지 조사: {state['topic']}의 실내 장소를 찾았습니다."]}
+
+
+def find_budget(state: ResearchState) -> dict:
+    return {"notes": [f"예산 조사: {state['topic']}의 입장료 정보를 찾았습니다."]}
+
+
+def find_meal(state: ResearchState) -> dict:
+    return {"notes": [f"식사 조사: {state['topic']}의 주변 식당 정보를 찾았습니다."]}
+
+
+builder = StateGraph(ResearchState)
+builder.add_node("destination", find_destination)
+builder.add_node("budget", find_budget)
+builder.add_node("meal", find_meal)
+builder.add_edge(START, "destination")
+builder.add_edge("destination", "budget")
+builder.add_edge("budget", "meal")
+builder.add_edge("meal", END)
+graph = builder.compile()
+
+for state in graph.stream({"topic": "청량리 여행", "notes": []}, stream_mode="values"):
+    print(len(state["notes"]), state["notes"])
+```
+
+로컬에서 실행한 결과다. 매번 새 리스트로 교체되어 마지막 메모 하나만 남는다.
+
+```text
+0 []
+1 ['관광지 조사: 청량리 여행의 실내 장소를 찾았습니다.']
+1 ['예산 조사: 청량리 여행의 입장료 정보를 찾았습니다.']
+1 ['식사 조사: 청량리 여행의 주변 식당 정보를 찾았습니다.']
+```
+
+**주의: 리듀서가 있으면 새 값만 반환한다**
+
+리듀서가 있는 키에 `state["notes"] + [새 메모]`처럼 기존 값까지 합쳐 반환하면, 리듀서가 그 리스트를 다시 기존 값 뒤에 붙여 중복이 생긴다. 설명용으로 만든 예제다.
+
+```python
+import operator
+from typing import Annotated, TypedDict
+from langgraph.graph import START, END, StateGraph
+
+
+class NoteState(TypedDict):
+    notes: Annotated[list[str], operator.add]
+
+
+def first(state: NoteState) -> dict:
+    return {"notes": ["첫 번째 메모"]}
+
+
+def second_wrong(state: NoteState) -> dict:
+    # 기존 메모까지 다시 합쳐 반환하면 리듀서가 한 번 더 이어 붙인다
+    return {"notes": state["notes"] + ["두 번째 메모"]}
+
+
+builder = StateGraph(NoteState)
+builder.add_node("first", first)
+builder.add_node("second", second_wrong)
+builder.add_edge(START, "first")
+builder.add_edge("first", "second")
+builder.add_edge("second", END)
+graph = builder.compile()
+
+print(graph.invoke({"notes": []}))
+```
+
+로컬에서 실행한 결과다.
+
+```text
+{'notes': ['첫 번째 메모', '첫 번째 메모', '두 번째 메모']}
+```
+
+기존 값 `['첫 번째 메모']`에 반환값 `['첫 번째 메모', '두 번째 메모']`가 이어 붙었다. 정리하면 리듀서가 없는 키는 **전체 값**을, 리듀서가 있는 키는 **추가할 값만** 반환한다. 이 글의 예제들이 `path`를 `state["path"] + [...]`로 반환하는 것은 `path`에 리듀서가 없기 때문이다.
+
+## ☘️ 조건 엣지로 다음 노드 고르기
+
+**경로 함수와 add_conditional_edges**
+
+지금까지의 엣지는 항상 같은 노드로 이동했다. `add_conditional_edges(출발 노드, 경로 함수)`는 출발 노드가 끝나고 상태가 갱신된 뒤 경로 함수를 실행해, 그 함수가 반환한 **노드 이름 문자열**로 이동한다.
+
+- **노드**: 상태를 받아 부분 갱신 딕셔너리를 반환한다. 그래프에 `add_node`로 등록된다.
+- **경로 함수**: 상태를 받아 다음 노드 이름을 반환한다. 노드로 등록하지 않으며 상태를 바꾸지 않는다.
+
+경로 함수의 반환 타입에 쓴 `Literal["budget", "destination", "general"]`은 가능한 값을 나타내는 타입 힌트다. 실행 중에 값을 검증하거나 보정하지는 않지만, LangGraph는 이 힌트를 읽어 `classify`에서 갈 수 있는 노드를 파악하고 그래프 구조를 그릴 때 사용한다.
+
+아래 예제는 질문의 키워드로 `route`를 정하고, 그 값에 따라 세 답변 노드 중 하나로 이동한다.
+
+```python
+from typing import TypedDict, Literal
+from langgraph.graph import START, END, StateGraph
+
+
+class RouteState(TypedDict):
+    question: str
+    route: str
+    answer: str
+    path: list[str]
+
+
+def classify(state: RouteState) -> dict:
+    """Router Node: 질문을 분류해 route 상태를 만든다"""
+    question = state["question"]
+    # any(): 하나라도 True면 True
+    if any(word in question for word in ("예산", "비용", "얼마", "입장료")):
+        route = "budget"
+    elif any(word in question for word in ("장소", "관광지", "실내", "갈 만한")):
+        route = "destination"
+    else:
+        route = "general"
+    return {"route": route, "path": ["classify"]}  # 첫 노드라 빈 path에서 시작
+
+
+def budget(state: RouteState) -> dict:
+    return {"answer": "인원과 항목을 확인해 예산을 계산합니다.", "path": state["path"] + ["budget"]}
+
+
+def destination(state: RouteState) -> dict:
+    return {"answer": "여행지 문서에서 조건에 맞는 장소를 검색합니다.", "path": state["path"] + ["destination"]}
+
+
+def general(state: RouteState) -> dict:
+    return {"answer": "일반 여행 안내로 답합니다.", "path": state["path"] + ["general"]}
+
+
+def choose_route(state: RouteState) -> Literal["budget", "destination", "general"]:
+    return state["route"]
+
+
+def build_graph():
+    builder = StateGraph(RouteState)
+    builder.add_node("classify", classify)
+    builder.add_node("budget", budget)
+    builder.add_node("destination", destination)
+    builder.add_node("general", general)
+
+    builder.add_edge(START, "classify")
+    builder.add_conditional_edges("classify", choose_route)
+    # 세 답변 노드의 종료 엣지를 등록할 뿐, 세 노드를 모두 실행하지는 않는다
+    for node in ("budget", "destination", "general"):
+        builder.add_edge(node, END)
+    return builder.compile()
+
+
+route_graph = build_graph()
+
+question = "입장료가 싼 실내 장소는?"
+route_initial = {"question": question, "route": "", "answer": "", "path": []}
+
+# 1) 분류 노드와 경로 함수를 단독으로 호출
+partial = classify(route_initial)
+print(partial)
+print(choose_route({**route_initial, **partial}))
+
+# 2) 그래프 실행: 노드별 부분 갱신 관찰
+for update in route_graph.stream(route_initial, stream_mode="updates"):
+    print(update)
+
+# 3) 여러 질문의 경로 확인
+questions = ["3명 입장료는 얼마야?", "비 오는 날 갈 만한 실내 장소는?", "반려동물과 함께 갈 수 있나요?"]
+for question in questions:
+    state = {"question": question, "route": "", "answer": "", "path": []}
+    result = route_graph.invoke(state)
+    print(question, result["route"], result["path"])
+```
+
+그래프 구조는 다음과 같다.
+
+```text
+                 ┌→ budget ──────┐
+START → classify ┼→ destination ─┼→ END
+                 └→ general ─────┘
+```
+
+노트북에는 그래프 실행 셀의 출력이 저장되어 있지 않아, 위 코드를 로컬에서 실행해 확인했다. 1)은 노트북에서 "분류 결과와 다음 이름을 먼저 읽는다"는 설명만 있고 호출 코드가 없던 부분을 채운 것이다.
+
+```text
+{'route': 'budget', 'path': ['classify']}
+budget
+{'classify': {'route': 'budget', 'path': ['classify']}}
+{'budget': {'answer': '인원과 항목을 확인해 예산을 계산합니다.', 'path': ['classify', 'budget']}}
+3명 입장료는 얼마야? budget ['classify', 'budget']
+비 오는 날 갈 만한 실내 장소는? destination ['classify', 'destination']
+반려동물과 함께 갈 수 있나요? general ['classify', 'general']
+```
+
+- "입장료가 싼 실내 장소는?"에는 "입장료"와 "실내"가 모두 있지만, `if`가 예산 키워드를 먼저 검사하므로 `budget`이 된다. 조건의 순서가 곧 우선순위다.
+- 경로 함수가 `budget`을 반환한 것(1)과 `budget` 노드가 실제로 실행된 것(2)은 별개다. `updates` 모드 출력을 보면 `classify` 다음에 `budget`만 실행되고 `destination`과 `general`은 실행되지 않았다.
+- 키워드가 하나도 없는 "반려동물과 함께 갈 수 있나요?"는 `else`의 `general`로 간다. 키워드 규칙은 단순하지만, 등록된 단어가 없으면 의도와 다르게 분류될 수 있다.
+
+## ☘️ 질문 라우터: RAG 경로와 일반 경로
+
+**구조**
+
+라우터(router)는 입력을 분류해 처리 경로를 고르는 역할이다. 여기서는 여행지 문서가 필요한 질문은 문서를 검색한 뒤 답하는 RAG 경로로, 나머지는 모델에 바로 묻는 일반 경로로 보낸다. RAG(Retrieval-Augmented Generation)는 질문과 관련된 문서를 먼저 검색해 그 내용을 근거로 모델이 답하게 하는 방식이다.
+
+```text
+                 ┌→ retrieve → rag_answer ─┐
+START → classify ┤                         ├→ END
+                 └→ general ───────────────┘
+```
+
+사용하는 도구는 두 가지다.
+
+- **임베딩 모델**(`OpenAIEmbeddings`): 문장을 숫자 벡터로 바꾼다. 의미가 비슷한 문장은 가까운 벡터가 된다.
+- **벡터 저장소**(`InMemoryVectorStore`): `from_texts()`로 문장 리스트를 임베딩해 메모리에 저장하고, `similarity_search(질문, k=2)`로 질문 벡터와 가장 가까운 문서 2개를 돌려준다. 메모리에만 있으므로 프로그램이 끝나면 사라진다.
+
+**전체 코드**
+
+OpenAI API를 호출하므로 실행하려면 프로젝트 폴더의 `.env` 파일에 `OPENAI_API_KEY=발급받은_키`를 넣어 두어야 한다. `load_dotenv()`가 이 값을 환경 변수로 읽고, `ChatOpenAI`와 `OpenAIEmbeddings`가 자동으로 사용한다. 필요한 패키지는 `langgraph`, `langchain-openai`, `langchain-core`, `python-dotenv`다.
+
+```python
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from typing import TypedDict, Literal
+from langgraph.graph import START, END, StateGraph
+from langchain_core.vectorstores import InMemoryVectorStore
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+
+class RouterState(TypedDict):
+    question: str
+    route: str
+    context: list[str]  # 검색된 문서 본문 문자열들
+    answer: str
+    path: list[str]
+
+
+DOCUMENTS = [
+    "롯데월드 아쿠아리움은 실내 장소이며 입장료는 35,000원이다.",
+    "서울스카이는 실내 전망대이며 입장료는 31,000원이다.",
+    "석촌호수는 무료 야외 산책 장소이다."
+]
+
+embeddings = OpenAIEmbeddings(model="text-embedding-3-small", request_timeout=20, max_retries=0)
+model = ChatOpenAI(model="gpt-4.1-mini", temperature=0, max_tokens=300, timeout=20, max_retries=0, use_responses_api=False)
+
+# 문서 3개를 임베딩해 메모리 벡터 저장소 구성 (여기서 임베딩 API 호출)
+store = InMemoryVectorStore.from_texts(DOCUMENTS, embedding=embeddings)
+
+
+def classify(state: RouterState) -> dict:
+    """Query Router: 여행지 문서가 필요한 질문인지 판단"""
+    destination_words = (
+        "아쿠아리움", "서울스카이", "석촌호수", "입장료", "장소", "실내", "무료"
+    )
+    route = "rag" if any(word in state["question"] for word in destination_words) else "general"
+    return {"route": route, "path": ["classify"]}
+
+
+def route_after_classify(state: RouterState) -> Literal["retrieve", "general"]:
+    """route 상태 값을 실제 다음 노드 이름으로 바꾼다"""
+    return "retrieve" if state["route"] == "rag" else "general"
+
+
+def retrieve(state: RouterState) -> dict:
+    docs = store.similarity_search(state["question"], k=2)
+    return {
+        "context": [doc.page_content for doc in docs],
+        "path": state["path"] + ["retrieve"]
+    }
+
+
+def rag_answer(state: RouterState) -> dict:
+    prompt = f"문서만 근거로 답하세요.\n문서: {state['context']}\n질문: {state['question']}"
+    print("모델에 보낼 요청", prompt)
+    return {
+        "answer": str(model.invoke(prompt).content),
+        "path": state["path"] + ["rag_answer"]
+    }
+
+
+def general(state: RouterState) -> dict:
+    return {
+        "answer": str(model.invoke(state["question"]).content),
+        "path": state["path"] + ["general"]
+    }
+
+
+builder = StateGraph(RouterState)
+for name, function in [("classify", classify), ("retrieve", retrieve),
+                       ("rag_answer", rag_answer), ("general", general)]:
+    builder.add_node(name, function)
+
+builder.add_edge(START, "classify")
+builder.add_conditional_edges("classify", route_after_classify)
+builder.add_edge("retrieve", "rag_answer")
+builder.add_edge("rag_answer", END)
+builder.add_edge("general", END)
+graph = builder.compile()
+
+
+# RAG 경로
+question = "아쿠아리움 입장료는 얼마야?"
+initial = {"question": question, "route": "", "context": [], "answer": "", "path": []}
+print(initial)
+
+rag_states = []
+for snapshot in graph.stream(initial, config={"recursion_limit": 10}, stream_mode="values"):
+    rag_states.append(snapshot)
+    print(snapshot["path"], "근거 수:", len(snapshot["context"]))
+rag_result = rag_states[-1]
+
+print(rag_result["context"])
+print(rag_result["answer"])
+print(rag_result["path"])
+
+# 일반 경로
+question = "여행 가방을 가볍게 싸는 방법은?"
+general_initial = {"question": question, "route": "", "context": [], "answer": "", "path": []}
+
+general_result = graph.invoke(general_initial, config={"recursion_limit": 10})
+
+print(general_result["path"])
+print("Context:", general_result["context"] or "사용하지 않음")
+print(general_result["answer"])
+```
+
+노트북의 코드를 실행 순서대로 한 파일로 모은 것이다. 노트북에는 사용하지 않는 `from websockets import Router`가 있었는데, 이 코드와 관계없고 `websockets` 패키지가 없으면 `ImportError`가 나므로 제거했다. 1장 노트북의 `from regex import P`도 같은 이유로 필요 없는 import다.
+
+**RAG 경로 실행 결과**
+
+유료 API 호출이 필요해 직접 실행하지 않았다. 아래는 노트북에 저장된 실행 결과다.
+
+```text
+{'question': '아쿠아리움 입장료는 얼마야?', 'route': '', 'context': [], 'answer': '', 'path': []}
+[] 근거 수: 0
+['classify'] 근거 수: 0
+['classify', 'retrieve'] 근거 수: 2
+모델에 보낼 요청 문서만 근거로 답하세요.
+문서: ['롯데월드 아쿠아리움은 실내 장소이며 입장료는 35,000원이다.', '서울스카이는 실내 전망대이며 입장료는 31,000원이다.']
+질문: 아쿠아리움 입장료는 얼마야?
+['classify', 'retrieve', 'rag_answer'] 근거 수: 2
+['롯데월드 아쿠아리움은 실내 장소이며 입장료는 35,000원이다.', '서울스카이는 실내 전망대이며 입장료는 31,000원이다.']
+아쿠아리움 입장료는 35,000원이다.
+['classify', 'retrieve', 'rag_answer']
+```
+
+- 질문에 "아쿠아리움"과 "입장료"가 있어 `classify`가 `route`를 `"rag"`로 정한다. 상태에 저장하는 값(`"rag"`)과 노드 이름(`"retrieve"`)이 다르기 때문에, `route_after_classify`가 둘을 연결해 준다.
+- `retrieve`가 끝난 시점에 근거 수가 0에서 2로 바뀐다. `similarity_search`는 `Document` 객체 리스트를 돌려주므로 `page_content`로 본문 문자열만 꺼내 `context`에 담는다.
+- `k=2`라서 질문과 직접 관계없는 서울스카이 문장도 함께 검색되었다. 그래도 모델은 아쿠아리움 문장에서 35,000원을 골라 답했다. 검색이 필요한 문장을 가져왔는지와 답변이 그 값을 정확히 썼는지는 따로 확인해야 한다.
+- `config={"recursion_limit": 10}`은 그래프가 최대 몇 단계까지 실행될 수 있는지 정하는 상한이다. 이 그래프는 최대 3단계라 영향을 주지 않지만, 반복 경로가 있는 그래프에서 무한 반복을 막는 안전장치가 된다.
+
+**일반 경로 실행 결과**
+
+노트북에 저장된 실행 결과다.
+
+```text
+['classify', 'general']
+Context: 사용하지 않음
+여행 가방을 가볍게 싸는 방법에 대해 몇 가지 팁을 알려드릴게요!
+
+1. **필수품만 챙기기**  
+   여행 기간과 목적에 맞게 꼭 필요한 물건만 선택하세요. ‘혹시 필요할지도 몰라’ 하는 생각은 줄이는 게 좋아요.
+
+2. **다용도 아이템 활용하기**  
+   예를 들어, 한 벌의 옷을 여러 상황에 맞게 입을 수 있도록 스타일링하거나, 다용도 화장품(예: 모이스처라이저 겸 선크림)을 사용하세요.
+
+3. **옷은 가볍고 얇은 소재로**  
+   무거운 옷보다는 가볍고 구김이 적은 옷을 선택하면 부피도 줄고, 세탁 후에도 빨리 마릅니다.
+
+4. **롤링 기법 사용하기**  
+   옷을 돌돌 말아서 싸면 공간을 절약할 수 있고, 주름도 덜 생겨요.
+
+5. **미니 사이즈 용품 준비하기**  
+   샴푸, 린스, 로션 등은 여행용 미니 사이즈로 준비하거나, 현지에서 구매하는 것도 방법입니다.
+
+6. **전자기기 최소화**  
+   꼭 필요한 전자기기만 챙기고, 충전기나 케이블도
+```
+
+- 질문에 여행지 키워드가 없어 `classify` → `general`로 끝난다. `retrieve`가 실행되지 않으므로 질문 임베딩과 문서 검색이 일어나지 않고, `context`는 초기값인 빈 리스트로 남는다. `context or "사용하지 않음"`은 빈 리스트일 때 출력 문구만 바꾸는 표현이며 상태를 바꾸지 않는다.
+- RAG 결과를 넘기지 않고 새 초기 상태로 실행했다. 체크포인터(실행 상태를 저장해 다음 실행으로 이어 주는 기능)를 설정하지 않았으므로 그래프는 앞 질문을 기억하지 않는다.
+- 답변이 "충전기나 케이블도"에서 끊겼다. 모델을 `max_tokens=300`으로 생성해 출력 토큰 상한에 도달했기 때문으로 보인다. 일반 경로처럼 답이 길어질 수 있는 질문에는 상한을 늘리거나, 프롬프트에서 답변 길이를 제한해야 한다.

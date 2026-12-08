@@ -1,0 +1,1240 @@
+---
+title: Workflow
+date: '2026-12-07'
+tags: ['TIL', 'python', 'langgraph', 'langchain', 'pydantic', 'ai-agent']
+draft: false
+summary: 여행 일정 예제로 Planner가 목표를 Pydantic Plan으로 나누고, Executor가 Task를 등록 함수로 실행하고, Validator가 코드로 결과를 판정하고, Replanner가 실패 이유를 보고 재시도나 중단을 고르는 LangGraph 워크플로를 정리했다. 예약처럼 되돌리기 어려운 도구는 HumanInTheLoopMiddleware로 실행 전에 사람의 승인을 받는다.
+---
+
+[소스코드: Update 12_ai-agent/10_Workflow lecture materials](https://github.com/woong3e/sesac_lecture/commit/643f5ae8566e8db8e9d28166a6b61b967f603e32)
+
+# 🍀 2026-12-07 / Workflow
+
+LLM에게 "아이와 비 오는 날 20만원 이내의 송파 하루 일정을 만들어줘"를 한 번에 맡기면 어떤 장소를 왜 골랐는지, 예산을 정말 지켰는지 확인하기 어렵다. 이 글은 일을 계획(Plan), 실행(Execute), 검증(Validate), 재계획(Replan)으로 나누고, 위험한 도구 실행 앞에는 사람의 승인을 두는 워크플로를 여행 일정 예제로 정리한다.
+
+## ☘️ 먼저 설명해보세요
+
+아래 질문을 자신의 말로 설명해보자. 설명할 수 있는 내용은 넘어가고, 막히는 내용은 `답 확인`으로 이동해 복습한다.
+
+1. 하나의 LLM 호출로 끝내지 않고 Planner, Executor, Validator, Replanner로 역할을 나누면 무엇을 확인할 수 있게 되나요? 각 역할에서 LLM이 맡는 부분과 일반 코드가 맡는 부분을 구분해보세요. → [답 확인](#️-plan-and-execute-워크플로와-공유-도메인-코드)
+2. Planner의 응답을 Pydantic `Plan` 모델로 받으면 어떤 잘못된 계획을 실행 전에 막을 수 있나요? 반대로 이 모델이 막지 못하는 잘못은 무엇인가요? → [답 확인](#️-planner-목표를-검증-가능한-plan으로-바꾸기)
+3. Plan에 들어 있는 Task 이름 문자열이 어떻게 실제 함수 호출로 바뀌고, 앞 Task의 결과는 어떻게 다음 Task로 전달되나요? → [답 확인](#️-executor와-validator-plan을-실행하고-결과로-판정하기)
+4. Validator가 LLM이 만든 완료 기준 문장 대신 코드로 결과를 판정하는 이유는 무엇인가요? Task 순서가 `budget → destination → compose`이면 어떤 보고서가 나오는지 설명해보세요. → [답 확인](#️-executor와-validator-plan을-실행하고-결과로-판정하기)
+5. 순서 오류는 다시 실행하고 예산 부족은 중단해야 하는 이유는 무엇인가요? 재계획이 끝없이 반복되지 않게 막는 장치도 설명해보세요. → [답 확인](#️-replanner-실패-보고서로-재시도와-중단-판단하기)
+6. 에이전트가 예약 도구를 호출하기 직전에 멈췄다가, 사람이 승인하거나 거절한 뒤 이어서 실행하려면 무엇이 필요한가요? → [답 확인](#️-예약-도구를-실행하기-전에-사람의-승인-받기)
+
+## ☘️ Plan-and-Execute 워크플로와 공유 도메인 코드
+
+**역할을 나누는 이유**
+
+Plan-and-Execute는 먼저 목표를 작업 목록으로 나누고, 그 목록을 순서대로 실행하는 방식이다. 이 글의 워크플로는 네 역할로 나뉜다.
+
+- **Planner**: 목표를 읽고 어떤 Task를 어떤 순서로 실행할지 정한다. LLM이 맡는다.
+- **Executor**: Plan의 Task 이름마다 미리 등록된 파이썬 함수를 호출한다. LLM을 쓰지 않는다.
+- **Validator**: 실행 결과를 요청 조건(날씨, 아이 동반, 예산)과 비교해 통과 여부와 실패 이유를 만든다. LLM을 쓰지 않는다.
+- **Replanner**: 실패 이유를 읽고 수정한 Plan으로 다시 실행할지(retry), 멈출지(stop) 정한다. LLM이 맡는다.
+
+LLM은 "무엇을 할지"만 정하고, 장소 검색과 비용 계산, 조건 검사는 결과가 매번 같은 일반 코드가 한다. 그래서 LLM이 "예산 안에 들어왔다"고 말하는지가 아니라 계산된 비용이 실제로 예산 이하인지로 성공을 판단할 수 있다.
+
+```text
+목표
+ └─> Planner ──> Executor ──> Validator ──┬─ 통과 ──────────────> 종료
+      (LLM)      (등록 함수)   (코드 검사)  ├─ 재시도 한도 도달 ───> 종료
+                    ^                      └─ 실패 ──> Replanner (LLM)
+                    │                                    ├─ retry: 수정 Plan
+                    └────────────────────────────────────┘
+                                                         └─ stop ──> 종료
+```
+
+**파일 구성**
+
+| 파일 | 내용 |
+| --- | --- |
+| `travel_domain.py` | Plan 계약, 요청·장소·초안·검증 보고서 모델, 장소 데이터와 업무 함수 |
+| `component1.py` | Task별 실행 함수, Executor·Validator용 State, 실행 결과 검증 함수 |
+| `component2.py` | Replanner의 판단 모델, 전체 워크플로 State, 재계획용 모델 생성 함수 |
+| `l_01_plan.py` | LLM으로 Plan을 만드는 `generate_plan`과 잘못된 Plan 차단 예시 |
+| `l_02_executor.py` | Task 이름과 함수 연결, Executor·Validator 노드, 실행 그래프 |
+| `01`~`04` 노트북 | 각 단계를 실행하고 저장된 결과를 남긴 실습 |
+
+`travel_domain.py`, `component1.py`, `component2.py`는 docstring에 "수업용"이라고 적혀 있고 노트북에서 "제공 Plan 계약", "공유 업무 함수"로 불러오는 준비 코드다. `l_02_executor.py`의 주석도 `component1.py`의 함수를 "제공받은 함수"라고 부르며, 그 함수들을 Task 이름에 연결하고 그래프로 묶는 부분을 이 파일에서 작성한다. 03 노트북의 메타데이터는 `l_03_replanner.py`를 원본 파일로 가리키지만 폴더에는 이 파일이 없고, Replanner 코드는 노트북 셀에만 있다.
+
+**공유 도메인 코드**
+
+아래 `travel_domain.py`는 모든 단계가 함께 쓰는 데이터 모델과 업무 함수다. 이후 예제가 이 모듈을 import하므로 전체를 먼저 보인다.
+
+```python
+# travel_domain.py
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+TaskName = Literal[
+    "requirements",
+    "weather",
+    "destination",
+    "budget",
+    "compose",
+]
+
+TASK_DESCRIPTIONS: dict[TaskName, str] = {
+    "requirements": "인원, 날씨, 아이 동반, 예산 조건 확인",
+    "weather": "날씨를 실내외 장소 선택 정책으로 변환",
+    "destination": "조건에 맞는 장소 후보 검색",
+    "budget": "후보별 인원 기준 예상 비용 계산",
+    "compose": "조사와 계산 결과로 일정 초안 작성",
+}
+
+
+class Plan(BaseModel):
+    """Planner와 Executor가 공유하는 실행 계약입니다."""
+
+    goal: str = Field(min_length=5)
+    tasks: list[TaskName] = Field(min_length=1, max_length=5)
+    success_criteria: list[str] = Field(min_length=1)
+
+    @field_validator("tasks")
+    @classmethod
+    def require_unique_tasks(cls, tasks: list[TaskName]) -> list[TaskName]:
+        """같은 Task가 반복되어 불필요한 실행을 만들지 않게 검사합니다."""
+        if len(tasks) != len(set(tasks)):
+            raise ValueError("Plan에는 같은 Task를 중복할 수 없습니다.")
+        return tasks
+
+
+class TripRequest(BaseModel):
+    """여행 조사 Node들이 공통으로 읽는 사용자 요구사항입니다."""
+
+    weather: Literal["rain", "clear"] = "rain"
+    people: int = Field(default=3, ge=1, le=10)
+    budget: int = Field(default=200_000, ge=10_000)
+    children: bool = True
+
+
+class Place(BaseModel):
+    """필터링과 비용 계산에 필요한 최소 장소 데이터입니다."""
+
+    name: str
+    indoor: bool
+    child_friendly: bool
+    admission_per_person: int
+
+
+class ItineraryDraft(BaseModel):
+    """Executor가 조사 결과로 만든 검증 가능한 일정 초안입니다."""
+
+    selected_place: str | None
+    indoor: bool
+    child_friendly: bool
+    estimated_cost: int = Field(ge=0)
+    summary: str
+
+
+class ValidationReport(BaseModel):
+    """Validator가 완료 기준과 Draft를 비교한 결과입니다."""
+
+    passed: bool
+    failed_conditions: list[str]
+
+
+PLACES = [
+    Place(
+        name="롯데월드 아쿠아리움",
+        indoor=True,
+        child_friendly=True,
+        admission_per_person=35_000,
+    ),
+    Place(
+        name="서울스카이",
+        indoor=True,
+        child_friendly=True,
+        admission_per_person=31_000,
+    ),
+    Place(
+        name="서울책보고",
+        indoor=True,
+        child_friendly=True,
+        admission_per_person=0,
+    ),
+    Place(
+        name="석촌호수",
+        indoor=False,
+        child_friendly=True,
+        admission_per_person=0,
+    ),
+    Place(
+        name="올림픽공원",
+        indoor=False,
+        child_friendly=True,
+        admission_per_person=0,
+    ),
+]
+
+
+def search_destinations(request: TripRequest) -> list[Place]:
+    """날씨와 아이 동반 조건으로 실제 장소 목록을 필터링합니다.
+
+    비가 오면 실내 장소만 남기고, children이 True면 아이 친화 장소만
+    남깁니다. 따라서 요청값을 바꾸면 결과 개수와 장소가 달라집니다.
+    """
+    candidates = PLACES
+    if request.weather == "rain":
+        candidates = [place for place in candidates if place.indoor]
+    if request.children:
+        candidates = [place for place in candidates if place.child_friendly]
+    return candidates
+
+
+def analyze_weather(request: TripRequest) -> dict[str, str | bool]:
+    """날씨 입력을 일정 작성에서 사용할 실내외 정책으로 변환합니다."""
+    if request.weather == "rain":
+        return {
+            "condition": "비",
+            "indoor_required": True,
+            "advice": "실내 장소를 우선하고 야외 장소는 제외합니다.",
+        }
+    return {
+        "condition": "맑음",
+        "indoor_required": False,
+        "advice": "실내와 야외 장소를 모두 후보로 사용할 수 있습니다.",
+    }
+
+
+def calculate_budget_options(
+    request: TripRequest,
+    places: list[Place],
+) -> list[dict[str, int | str | bool]]:
+    """후보 장소마다 인원수 기반 예상 총비용과 예산 충족 여부를 계산합니다.
+
+    총비용은 입장료와 수업용 식비·교통비 추정치의 합계입니다. 실제 가격으로
+    오해하지 않도록 각 결과에 estimate라는 성격을 유지합니다.
+    """
+    meal = 20_000 * request.people
+    transport = 5_000 * request.people
+    options = []
+    for place in places:
+        admission = place.admission_per_person * request.people
+        total = admission + meal + transport
+        options.append(
+            {
+                "place": place.name,
+                "admission": admission,
+                "meal": meal,
+                "transport": transport,
+                "total": total,
+                "within_budget": total <= request.budget,
+            }
+        )
+    return options
+
+
+def build_evidence(
+    request: TripRequest,
+    places: list[Place],
+    weather: dict[str, str | bool],
+    budget_options: list[dict[str, int | str | bool]],
+) -> list[str]:
+    """구조화된 조사 결과를 Writer Prompt에 넣을 근거 문장으로 바꿉니다."""
+    evidence = [
+        (
+            f"요청 조건: {request.people}명, 예산 {request.budget:,}원, "
+            f"아이 동반 {request.children}"
+        ),
+        f"날씨 판단: {weather['condition']} / {weather['advice']}",
+    ]
+    place_by_name = {place.name: place for place in places}
+    for option in budget_options:
+        place = place_by_name[str(option["place"])]
+        evidence.append(
+            f"{place.name}: {'실내' if place.indoor else '야외'}, "
+            f"아이 친화 {place.child_friendly}, 예상 총비용 {option['total']:,}원, "
+            f"예산 충족 {option['within_budget']}"
+        )
+    return evidence
+
+
+def compose_draft(
+    request: TripRequest,
+    places: list[Place],
+    budget_options: list[dict[str, int | str | bool]],
+) -> ItineraryDraft:
+    """예산을 충족하는 후보 중 가장 저렴한 장소로 일정 초안을 만듭니다.
+
+    만족하는 후보가 없으면 장소를 임의로 고르지 않고 selected_place=None으로
+    남깁니다. 이 값은 Validator가 실패 원인을 명확하게 판단하게 합니다.
+    """
+    affordable = [
+        option for option in budget_options if bool(option["within_budget"])
+    ]
+    if not affordable:
+        return ItineraryDraft(
+            selected_place=None,
+            indoor=False,
+            child_friendly=False,
+            estimated_cost=0,
+            summary="현재 조건과 예산을 모두 만족하는 장소를 선택하지 못했습니다.",
+        )
+
+    selected = min(affordable, key=lambda option: int(option["total"]))
+    place = next(place for place in places if place.name == selected["place"])
+    return ItineraryDraft(
+        selected_place=place.name,
+        indoor=place.indoor,
+        child_friendly=place.child_friendly,
+        estimated_cost=int(selected["total"]),
+        summary=(
+            f"선택 장소는 {place.name}입니다. "
+            f"{request.people}명 예상 비용은 {int(selected['total']):,}원입니다."
+        ),
+    )
+
+
+def validate_draft(
+    request: TripRequest,
+    draft: ItineraryDraft,
+) -> ValidationReport:
+    """Draft를 장소 존재, 날씨, 아이 동반, 예산 기준으로 검증합니다."""
+    if draft.selected_place is None:
+        return ValidationReport(
+            passed=False,
+            failed_conditions=["조건을 만족하는 장소가 선택되지 않았습니다."],
+        )
+    failures = []
+    if request.weather == "rain" and not draft.indoor:
+        failures.append("비 오는 날에는 실내 장소가 필요합니다.")
+    if request.children and not draft.child_friendly:
+        failures.append("아이 동반 가능 장소가 필요합니다.")
+    if draft.estimated_cost > request.budget:
+        failures.append(
+            f"예상 비용 {draft.estimated_cost:,}원이 예산 {request.budget:,}원을 초과합니다."
+        )
+    return ValidationReport(
+        passed=not failures,
+        failed_conditions=failures,
+    )
+```
+
+핵심 동작은 세 함수에 있다.
+
+- `search_destinations`: 비가 오면(`weather="rain"`) 실내 장소만, 아이를 동반하면 아이 친화 장소만 남긴다. 기본 요청이면 롯데월드 아쿠아리움, 서울스카이, 서울책보고 세 곳이 남는다.
+- `calculate_budget_options`: 3명 기준으로 식비 60,000원과 교통비 15,000원이 모든 장소에 붙는다. 여기에 입장료를 더해 아쿠아리움 180,000원, 서울스카이 168,000원, 서울책보고 75,000원이 된다. 따라서 3명이면 어떤 장소를 골라도 최소 75,000원이 든다.
+- `compose_draft`: 예산 안에 드는 후보 중 가장 싼 곳을 고르고, 하나도 없으면 장소를 임의로 고르지 않고 `selected_place=None`으로 남긴다.
+
+`build_evidence`는 조사 결과를 문장으로 바꾸는 함수지만 이 폴더의 다른 코드와 노트북에서는 호출하지 않는다.
+
+**실행 환경**
+
+예제는 `langgraph 1.2.24`, `langchain 1.5.2`, `langchain-openai 1.8.5`, `pydantic 2.14.4` 환경에서 작성되었다. LLM을 호출하는 코드를 실행하려면 실행 위치나 그 상위 폴더의 `.env` 파일에 `OPENAI_API_KEY=발급받은_키` 한 줄을 넣어야 한다. `load_dotenv()`가 이 파일을 읽어 환경 변수로 등록한다.
+
+## ☘️ Planner: 목표를 검증 가능한 Plan으로 바꾸기
+
+**Plan은 Planner와 Executor 사이의 계약**
+
+Planner의 출력은 자유로운 문장이 아니라 `Plan` 객체다. `Plan`은 세 필드를 가진다.
+
+- `goal`: 원래 목표 문장. 5자 이상이어야 한다.
+- `tasks`: 실행할 Task 이름을 순서대로 담은 리스트. 1~5개이고, `TaskName`에 있는 다섯 이름만 허용되며 중복은 `require_unique_tasks`가 막는다.
+- `success_criteria`: 완료 기준을 설명하는 문장 목록. 1개 이상이어야 한다.
+
+이 규칙 덕분에 LLM이 `search_everything`처럼 실행할 함수가 없는 Task를 만들거나 같은 Task를 두 번 넣으면 실행 전에 예외가 발생한다. 다만 Pydantic은 값의 형식만 검사한다. `budget`이 `destination`보다 앞에 오는 순서 오류는 형식상 올바르므로 막지 못하고, 실행한 뒤 Validator가 찾아낸다.
+
+`l_01_plan.py`는 이 차단 동작을 보여 주는 `show_invalid_plan`과, LLM으로 Plan을 만드는 `generate_plan`을 담고 있다.
+
+```python
+# l_01_plan.py
+import os
+
+from dotenv import load_dotenv
+from langchain_openai import ChatOpenAI
+from pydantic import ValidationError
+
+from travel_domain import Plan, TASK_DESCRIPTIONS
+
+DEMO_GOALS = [
+    "송파구 관광지 한 곳의 3명 예상 비용만 계산해줘.",
+    "아이와 비 오는 날 20만원 이내의 송파 하루 일정을 만들어줘."
+]
+
+def show_invalid_plan() -> None:
+    """등록되지 않은 Task와 중복 Task가 Plan계약에서 차단됨을 보여줌"""
+    examples = [
+        {
+            "goal": "송파 여행 계획",
+            "tasks": ["search_everything"],
+            "success_criteria": ["검색 완료"]
+        },
+        {
+            "goal": "송파 여행 계획",
+            "tasks": ["destination", "destination"],
+            "success_criteria": ["장소 선택"]
+        }
+    ]
+    print("\n[잘못된 Plan 차단]")
+    for value in examples:
+        try:
+            Plan.model_validate(value)
+        except ValidationError as error:
+            print("-", error.errors()[0]["msg"])
+
+def generate_plan(goal: str) -> Plan:
+    load_dotenv()
+    if not os.getenv("OPENAI_API_KEY"):
+        raise SystemExit(".env에 OPENAI_API_KEY를 설정하세요.")
+
+    planner = ChatOpenAI(
+        model="gpt-4o-mini",
+        temperature=0,
+    ).with_structured_output(Plan)
+    task_guide = "\n".join(
+        f"- {name}: {description}" for name, description in TASK_DESCRIPTIONS.items()
+    )
+    plan = planner.invoke(
+        "목표를 실행 Task로 분해하세요. 아래 등록 Task중 꼭 필요한 것만 "
+        "실행 순서대로 선택하세요. 비용 계산에는 destination 다음 budget이 필요합니다. "
+        "전체 일정 요청에는 destination, budget, compose를 이 순서로 포함하고 "
+        "compose를 마지막에 두세요.\n"
+        f"{task_guide}\n[목표]\n{goal}"
+    )
+    return Plan.model_validate(plan)
+
+def print_plan(plan: Plan) -> None:
+    """검증된 Plan의 Task순서와 각 Task의 실제 책임을 출력"""
+    print("목표: ", plan.goal)
+    for index, task in enumerate(plan.tasks, start=1):
+        print(f"{index}. {task}: {TASK_DESCRIPTIONS[task]}")
+    print("완료 기준:", plan.success_criteria)
+
+def main() -> None:
+    show_invalid_plan()
+    for goal in DEMO_GOALS:
+        plan = generate_plan(goal)
+        print("\n[LLM Plan]")
+        print_plan(plan)
+
+if __name__ == "__main__":
+    main()
+```
+
+`show_invalid_plan()`은 LLM 없이 실행되므로 직접 실행해 확인했다. 첫 번째 예시는 허용되지 않은 Task 이름 때문에, 두 번째는 중복 Task 때문에 `ValidationError`가 발생한다.
+
+```text
+[잘못된 Plan 차단]
+- Input should be 'requirements', 'weather', 'destination', 'budget' or 'compose'
+- Value error, Plan에는 같은 Task를 중복할 수 없습니다.
+```
+
+`generate_plan`에서 중요한 부분은 다음과 같다.
+
+- `with_structured_output(Plan)`: `Plan`의 JSON 스키마를 모델에 전달하고, 응답을 `Plan` 객체로 파싱해 돌려준다. 따라서 `planner.invoke(...)`의 반환값은 문자열이 아니라 `Plan`이다. 파싱 과정에서 Pydantic 검증이 실패하면 예외가 발생한다.
+- `task_guide`: `TASK_DESCRIPTIONS`를 `- 이름: 설명` 형식의 줄로 바꿔 이어 붙인 문자열이다. LLM은 이 목록을 보고 Task 이름을 고른다. Task 이름은 문자열일 뿐이고, 실제 함수와의 연결은 Executor가 한다.
+- 프롬프트의 순서 규칙: "비용 계산에는 destination 다음 budget"처럼 Task 사이의 의존 관계를 직접 알려 준다. 장소 후보가 있어야 그 후보의 비용을 계산할 수 있기 때문이다.
+- 마지막 `Plan.model_validate(plan)`: `plan`은 이미 `Plan` 객체이므로 Pydantic v2 기본 설정에서는 같은 객체가 그대로 반환된다. 다시 검증하는 효과는 없지만 반환 타입을 명확히 드러낸다.
+
+**목표에 따라 달라지는 Plan**
+
+01 노트북은 같은 작업 안내에 목표만 바꿔 두 Plan을 비교한다. 노트북에서는 `generate_plan` 대신 같은 프롬프트를 셀에서 직접 만들고, 모델은 `gpt-4.1-mini`를 쓴다.
+
+```python
+# 01_Planner.ipynb
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from langchain_openai import ChatOpenAI
+from travel_domain import Plan, TASK_DESCRIPTIONS
+
+planner = ChatOpenAI(model="gpt-4.1-mini", temperature=0).with_structured_output(Plan)
+
+task_guide = "\n".join(f"- {name}: {description}" for name, description in TASK_DESCRIPTIONS.items())
+print(task_guide)
+
+goal = "송파구 관광지 한 곳의 3명 예상 비용만 계산해줘"
+planner_instruction= (
+    "목표를 실행 Task로 분해하세요. 아래 등록 Task중 꼭 필요한 것만 실행 순서대로 선택하세요. "
+    "비용 계산에는 destination 다음 budget이 필요합니다. 전체 일정 요청에는 destination, budget, compose를 "
+    "이 순서로 포함하고 compose를 마지막에 두세요.\n" + task_guide + "\n[목표]\n"
+)
+planner_prompt = planner_instruction + goal
+
+plan = planner.invoke(planner_prompt)
+print(type(plan).__name__)
+print(plan.model_dump())    # model_dump() : 객체의 필드와 값을 딕셔너리로 바꿔 출력
+
+schedule_goal = "아이와 비 오는 날 20만원 이내의 송파 하루 일정을 만들어줘."
+schedule_prompt = planner_instruction + schedule_goal
+
+schedule_plan = planner.invoke(schedule_prompt)
+
+print("비용 목표:", plan.tasks)
+print("일정 목표:", schedule_plan.tasks)
+print("일정 완료 기준", schedule_plan.success_criteria)
+```
+
+노트북에 저장된 실행 결과는 다음과 같다. LLM 응답이므로 다시 실행하면 문장이나 Task 구성이 달라질 수 있다.
+
+```text
+- requirements: 인원, 날씨, 아이 동반, 예산 조건 확인
+- weather: 날씨를 실내외 장소 선택 정책으로 변환
+- destination: 조건에 맞는 장소 후보 검색
+- budget: 후보별 인원 기준 예상 비용 계산
+- compose: 조사와 계산 결과로 일정 초안 작성
+Plan
+{'goal': '송파구 관광지 한 곳의 3명 예상 비용만 계산해줘', 'tasks': ['requirements', 'destination', 'budget'], 'success_criteria': ['3명의 인원 조건이 반영되었다.', '송파구 관광지 한 곳이 선정되었다.', '선정된 관광지의 예상 비용이 계산되었다.']}
+비용 목표: ['requirements', 'destination', 'budget']
+일정 목표: ['requirements', 'destination', 'budget', 'compose']
+일정 완료 기준 ['아이와 함께 할 수 있는 일정이어야 한다.', '비 오는 날에 적합한 실내 장소를 포함해야 한다.', '총 비용이 20만원 이내여야 한다.', '송파 지역 내에서 일정이 구성되어야 한다.', '일정 초안이 명확하게 작성되어야 한다.']
+```
+
+비용만 묻는 목표는 `compose` 없이 `budget`에서 끝나고, 전체 일정 목표는 마지막에 `compose`가 붙는다. 두 Plan 모두 `destination`이 `budget`보다 앞에 있다.
+
+`success_criteria`는 LLM이 쓴 설명 문장이다. "총 비용이 20만원 이내여야 한다"라는 문장이 있다고 해서 그 조건이 검사되는 것은 아니다. 실제 검사는 다음 단계의 Validator가 `TripRequest`의 예산·날씨·아이 동반 값으로 한다.
+
+## ☘️ Executor와 Validator: Plan을 실행하고 결과로 판정하기
+
+**Task별 실행 함수와 공유 context**
+
+`component1.py`는 Task 하나마다 실행 함수 하나를 제공한다. 모든 함수는 같은 형태 `(request, context) -> None`을 가진다. 결과를 반환하지 않고 `context` 딕셔너리에 직접 넣기 때문에, 같은 `context`를 넘기면 앞 Task의 결과를 다음 Task가 읽을 수 있다. 예를 들어 `execute_budget`은 `context["destinations"]`를 읽어 비용을 계산한다.
+
+```python
+# component1.py
+from typing import Any, NotRequired, TypedDict
+
+from travel_domain import (
+    ItineraryDraft,
+    Plan,
+    TripRequest,
+    ValidationReport,
+    analyze_weather,
+    calculate_budget_options,
+    compose_draft,
+    search_destinations,
+    validate_draft,
+)
+
+
+Context = dict[str, Any]
+
+
+class LessonState(TypedDict):
+    """Executor와 Validator가 공유하는 수업용 State입니다."""
+
+    request: TripRequest
+    plan: Plan
+    path: list[str]
+    context: NotRequired[Context]
+    draft: NotRequired[ItineraryDraft]
+    validation: NotRequired[ValidationReport]
+
+
+def execute_requirements(request: TripRequest, context: Context) -> None:
+    """사용자 요구사항을 이후 Task가 읽을 Context에 저장합니다."""
+    context["requirements"] = request.model_dump()
+
+
+def execute_weather(request: TripRequest, context: Context) -> None:
+    """날씨를 실내외 장소 선택 정책으로 변환합니다."""
+    context["weather"] = analyze_weather(request)
+
+
+def execute_destination(request: TripRequest, context: Context) -> None:
+    """날씨와 아이 동반 조건으로 장소 후보를 검색합니다."""
+    context["destinations"] = search_destinations(request)
+
+
+def execute_budget(request: TripRequest, context: Context) -> None:
+    """검색된 장소별 예상 비용과 예산 충족 여부를 계산합니다."""
+    places = context.get("destinations", [])
+    context["budget_options"] = calculate_budget_options(request, places)
+
+
+def execute_compose(request: TripRequest, context: Context) -> None:
+    """장소와 비용 결과로 검증 가능한 일정 Draft를 만듭니다."""
+    places = context.get("destinations", [])
+    options = context.get("budget_options", [])
+    context["draft"] = compose_draft(request, places, options)
+
+
+def validate_execution(
+    plan: Plan,
+    request: TripRequest,
+    context: Context,
+    draft: ItineraryDraft,
+) -> ValidationReport:
+    """Plan의 Task 결과와 전체 일정 조건을 검사합니다."""
+    result_keys = {
+        "requirements": "requirements",
+        "weather": "weather",
+        "destination": "destinations",
+        "budget": "budget_options",
+    }
+    failures = [
+        f"{task} Task의 실행 결과가 없습니다."
+        for task, key in result_keys.items()
+        if task in plan.tasks and not context.get(key)
+    ]
+    if "compose" in plan.tasks:
+        options = context.get("budget_options", [])
+        if draft.selected_place is None and options and not any(
+            option["within_budget"] for option in options
+        ):
+            minimum_cost = min(int(option["total"]) for option in options)
+            failures.append(
+                f"가장 저렴한 후보도 예상 비용 {minimum_cost:,}원으로 "
+                f"예산 {request.budget:,}원을 초과합니다."
+            )
+        else:
+            failures.extend(validate_draft(request, draft).failed_conditions)
+
+    return ValidationReport(
+        passed=not failures,
+        failed_conditions=failures,
+    )
+```
+
+`LessonState`는 그래프 노드들이 주고받는 상태의 형태다. `request`, `plan`, `path`는 시작할 때 넣어야 하고, `NotRequired`로 표시한 `context`, `draft`, `validation`은 처음에는 없다가 노드가 반환한 값으로 추가된다.
+
+`validate_execution`은 두 단계로 검사한다.
+
+1. Plan에 들어 있는 Task마다 그 결과가 `context`에 실제로 있는지 본다. `not context.get(key)`는 키가 없을 때뿐 아니라 빈 리스트일 때도 참이므로, 장소 후보 없이 계산된 빈 `budget_options`도 "결과 없음"으로 판정된다.
+2. Plan에 `compose`가 있으면 초안을 검사한다. 비용 후보가 있는데 하나도 예산 안에 들지 않아 장소가 선택되지 않았다면 "가장 저렴한 후보도 예산 초과"라는 구체적인 이유를 남기고, 그 외에는 `validate_draft`로 장소 선택, 실내 여부, 아이 동반, 예산을 검사한다.
+
+Validator가 LLM의 `success_criteria`를 읽지 않고 이렇게 코드로 판정하는 이유는 결과가 매번 같고 실패 이유가 구체적이기 때문이다. 이 실패 이유가 다음 단계에서 Replanner의 판단 근거가 된다.
+
+**Task 이름을 함수에 연결하는 Executor와 그래프**
+
+`l_02_executor.py`는 Task 이름을 키로, 함수 객체를 값으로 가진 `TASK_HANDLERS` 딕셔너리를 만든다. `TASK_HANDLERS[task]`로 함수를 꺼내고 `(request, context)`를 붙여 호출하면, Plan의 문자열이 실제 함수 실행으로 바뀐다. 이 파일의 함수들은 02 노트북 셀에서 정의한 함수와 같으며, 03 노트북이 이 모듈에서 `executor`와 `validator`를 가져온다.
+
+```python
+# l_02_executor.py
+import argparse
+
+from langgraph.graph import END, START, StateGraph
+
+from l_01_plan import generate_plan
+from component1 import (
+    Context,
+    LessonState,
+    execute_budget,
+    execute_compose,
+    execute_destination,
+    execute_requirements,
+    execute_weather,
+    validate_execution
+)
+from travel_domain import ItineraryDraft, Plan, TripRequest
+
+# 1. 제공받은 함수를 Planner가 선택할 Task이름과 연결
+TASK_HANDLERS = {
+    "requirements": execute_requirements,
+    "weather": execute_weather,
+    "destination": execute_destination,
+    "budget": execute_budget,
+    "compose": execute_compose
+}
+
+def execute_plan(
+        request: TripRequest,
+        plan: Plan
+) -> tuple[Context, ItineraryDraft, list[str]]:
+    """Plan 순서대로 등록된 실행함수를 호출한다."""
+    context: Context = {}
+    path = []
+
+    for task in plan.tasks:
+        TASK_HANDLERS[task](request, context)
+        path.append(task)
+
+    if "draft" not in context:
+        raise ValueError("전체 일정 Plan에는 compose Task가 필요합니다.")
+    return context, context["draft"], path
+
+# 2. Executor와 Validator Node 생성
+def executor(state: LessonState) -> dict:
+    """Plan을 실행하고 중간 결과와 Draft를 State에 저장"""
+    context, draft, tasks = execute_plan(state["request"], state["plan"])
+    return {
+        "context": context,
+        "draft": draft,
+        "path": state["path"] + ["executor", *tasks]
+    }
+
+def validator(state: LessonState) -> dict:
+    """제공된 검증 함수로 실행 결과의 PASS 또는 FAIL을 만든다"""
+    report = validate_execution(
+        state["plan"],
+        state["request"],
+        state["context"],
+        state["draft"]
+    )
+    return {
+        "validation": report,
+        "path": state["path"] + ["validator"]
+    }
+
+# 3. 위의 노드를 이용해서 Graph 생성 및 연결
+def build_graph():
+    """START -> executor -> validator -> END Graph로 생성"""
+    builder = StateGraph(LessonState)
+    builder.add_node("executor", executor)
+    builder.add_node("validator", validator)
+    builder.add_edge(START, "executor")
+    builder.add_edge("executor", "validator")
+    builder.add_edge("validator", END)
+    return builder.compile()
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--budget", type=int, default=200_000, help="수업용 여행 예산")
+    args = parser.parse_args()
+    request = TripRequest(weather="rain", people=3, budget=args.budget, children=True)
+    goal = f"아이와 갈 송파 하루 일정을 만들어줘.\n조건: {request.model_dump()}"
+    plan = generate_plan(goal)
+    result = build_graph().invoke({"request": request, "plan": plan, "path": []})
+
+    print("[Plan]", plan.tasks)
+    print("[경로]", " -> ".join(result["path"]))
+    print("[Draft]", result["draft"])
+    print("[검증]", result["validation"])
+
+if __name__ == "__main__":
+    main()
+```
+
+- `execute_plan`: 빈 `context`를 반복문 밖에서 한 번 만들고, Task를 순서대로 실행하면서 실행한 이름을 `path`에 쌓는다. 반환값은 `(context, draft, path)` 튜플이다.
+- `executor` 노드: 튜플을 나눠 `context`, `draft`, `path`를 State에 반영할 딕셔너리로 반환한다. LangGraph 노드는 State 전체가 아니라 바꿀 키만 반환하면 된다. `path`에는 리듀서(여러 반환값을 합치는 규칙)가 없으므로 반환한 리스트가 기존 값을 덮어쓴다. 그래서 `state["path"] + [...]`로 기존 경로를 직접 이어 붙인다.
+- `validator` 노드: `validate_execution`의 결과를 `validation`에 넣는다.
+- `build_graph`: `START → executor → validator → END`로 고정된 그래프다. 검증에 실패해도 다시 실행하는 경로는 아직 없다.
+
+`python l_02_executor.py --budget 50000`처럼 예산을 바꿔 실행할 수 있다. 이 명령은 `generate_plan`이 OpenAI API를 호출하므로 API 키가 필요하다.
+
+**주의: compose가 없는 Plan은 보고서 대신 예외가 된다**
+
+`execute_plan`은 `compose`가 없어 `draft`가 만들어지지 않으면 `ValueError`를 발생시킨다. 이 예외는 Executor 노드 안에서 일어나므로 Validator까지 가지 못하고 그래프 실행 전체가 중단된다. 실제로 `tasks=["destination", "budget"]` Plan으로 그래프를 실행하면 다음 예외가 난다(LLM 없이 직접 실행해 확인).
+
+```text
+ValueError 전체 일정 Plan에는 compose Task가 필요합니다.
+```
+
+Plan 단계에서 걸러야 할 문제를 실행 중 예외로 처리하는 구조다. 뒤에 나오는 재계획 워크플로에서도 LLM이 `compose` 없는 수정 Plan을 내면 실패 보고서를 남기지 못하고 실행이 멈춘다. 재계획 루프에서 이 경우도 실패로 다루려면 예외 대신 `draft`를 만들지 않은 상태로 Validator에 넘기고, Validator가 "compose Task가 없습니다" 같은 실패 이유를 반환하도록 바꾸는 방법이 있다.
+
+**02 노트북의 실행과 결과**
+
+02 노트북은 위 함수들을 셀에서 정의한 뒤 아래 순서로 실행한다. 아래 코드는 셀에서 정의한 함수 대신 같은 내용의 `l_02_executor.py`에서 import하도록 옮긴 것이다.
+
+```python
+# 02_Executor_Validator.ipynb의 실행 셀
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from l_01_plan import generate_plan
+from l_02_executor import build_graph
+from travel_domain import TripRequest
+
+BUDGET = 200_000
+request = TripRequest(weather="rain", people=3, budget=BUDGET, children=True)
+goal = f"아이와 갈 송파 하루 일정을 만들어줘.\n조건: {request.model_dump()}"
+print(goal)
+
+plan = generate_plan(goal)
+print("작업 순서:", plan.tasks)
+
+execution_graph = build_graph()
+initial = {"request": request, "plan": plan, "path": []}
+result = execution_graph.invoke(initial)
+
+for option in result["context"].get("budget_options", []):
+    print(option["place"], option["total"], "원")
+print("일정 초안", result["draft"].model_dump())
+print("보고서:", result["validation"].model_dump())
+print("경로:", result["path"])
+```
+
+노트북에 저장된 실행 결과다.
+
+```text
+아이와 갈 송파 하루 일정을 만들어줘.
+조건: {'weather': 'rain', 'people': 3, 'budget': 200000, 'children': True}
+작업 순서: ['destination', 'budget', 'compose']
+롯데월드 아쿠아리움 180000 원
+서울스카이 168000 원
+서울책보고 75000 원
+일정 초안 {'selected_place': '서울책보고', 'indoor': True, 'child_friendly': True, 'estimated_cost': 75000, 'summary': '선택 장소는 서울책보고입니다. 3명 예상 비용은 75,000원입니다.'}
+보고서: {'passed': True, 'failed_conditions': []}
+경로: ['executor', 'destination', 'budget', 'compose', 'validator']
+```
+
+이번 Plan은 `gpt-4o-mini`를 쓰는 `generate_plan`이 만들었고, 01 노트북과 달리 `requirements`가 없다. 세 후보 모두 200,000원 이하이므로 가장 싼 서울책보고가 선택되고, 실내·아이 친화·예산 조건을 모두 만족해 `passed=True`가 된다. `path`를 보면 Executor 노드 안에서 Task가 Plan 순서대로 실행된 뒤 Validator가 실행되었음을 알 수 있다.
+
+**순서가 틀린 Plan의 보고서**
+
+Plan이 `budget → destination → compose` 순서라면 무슨 일이 생기는지 LLM 없이 Plan을 직접 넣어 확인했다. `budget`이 먼저 실행될 때 `context`에 `destinations`가 없으므로 빈 후보 목록으로 비용을 계산해 `budget_options=[]`가 된다. `compose`는 예산 안의 후보가 없으니 장소를 고르지 못한다.
+
+```text
+{'passed': False, 'failed_conditions': ['budget Task의 실행 결과가 없습니다.', '조건을 만족하는 장소가 선택되지 않았습니다.']}
+```
+
+`destinations`는 나중에 채워졌지만 이미 계산이 끝난 뒤라 쓰이지 않는다. 이 보고서가 다음 단계 Replanner의 입력이 된다.
+
+## ☘️ Replanner: 실패 보고서로 재시도와 중단 판단하기
+
+**재시도할 실패와 멈춰야 할 실패**
+
+검증 실패에는 두 종류가 있다.
+
+- **Plan을 고치면 해결되는 실패**: Task 순서가 틀렸거나 필요한 Task가 빠진 경우. 수정한 Plan으로 다시 실행하면 통과할 수 있다.
+- **Plan을 고쳐도 해결되지 않는 실패**: 3명이면 식비·교통비만으로 최소 75,000원이 드는데 예산이 50,000원인 경우. 어떤 Task 순서로 실행해도 결과는 같으므로 다시 실행하는 것은 비용 낭비다. 실패 이유를 남기고 멈추는 것이 올바른 결과다.
+
+Replanner는 실패 보고서를 읽고 이 둘을 구분한다. `component2.py`는 Replanner의 응답 형식과 전체 워크플로 State를 정의한다.
+
+```python
+# component2.py
+import os
+from typing import Literal, NotRequired, TypedDict
+
+from dotenv import load_dotenv
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, model_validator
+
+from component1 import Context
+from travel_domain import ItineraryDraft, Plan, TripRequest, ValidationReport
+
+
+class ReplanDecision(BaseModel):
+    """Replanner가 반환해야 하는 구조화된 판단입니다."""
+
+    action: Literal["retry", "stop"]
+    reason: str
+    plan: Plan | None = None
+
+    @model_validator(mode="after")
+    def require_plan_for_retry(self) -> "ReplanDecision":
+        """retry를 선택했는데 수정 Plan이 없는 결과를 차단합니다."""
+        if self.action == "retry" and self.plan is None:
+            raise ValueError("retry에는 수정 Plan이 필요합니다.")
+        return self
+
+
+class WorkflowState(TypedDict):
+    """네 Node가 공유하는 전체 Agentic Workflow State입니다."""
+
+    goal: str
+    request: TripRequest
+    retries: int
+    max_retries: int
+    path: list[str]
+    plan: NotRequired[Plan]
+    context: NotRequired[Context]
+    draft: NotRequired[ItineraryDraft]
+    validation: NotRequired[ValidationReport]
+    action: NotRequired[str]
+    reason: NotRequired[str]
+
+
+def require_api_key() -> None:
+    """환경 변수를 읽고 실제 LLM 실행에 필요한 API Key를 확인합니다."""
+    load_dotenv()
+    if not os.getenv("OPENAI_API_KEY"):
+        raise SystemExit(".env에 OPENAI_API_KEY를 설정하세요.")
+
+
+def create_replanner_model():
+    """ReplanDecision 형식으로 답하는 실제 OpenAI 모델을 만듭니다."""
+    return ChatOpenAI(
+        model="gpt-4o-mini",
+        temperature=0,
+    ).with_structured_output(ReplanDecision)
+
+
+def misordered_initial_plan(goal: str) -> Plan:
+    """첫 실행의 순서 오류를 재현합니다. 수정 판단은 실제 모델이 합니다."""
+    return Plan(
+        goal=goal,
+        tasks=["budget", "destination", "compose"],
+        success_criteria=["실내", "아이 동반 가능", "예산 이내"],
+    )
+```
+
+- `ReplanDecision`: `action`은 `"retry"` 또는 `"stop"`만 가능하다. `model_validator(mode="after")`는 필드 각각이 아니라 객체 전체가 만들어진 뒤 필드 사이의 관계를 검사한다. 여기서는 `retry`인데 `plan`이 없으면 다시 실행할 계획이 없으므로 `ValidationError`를 발생시킨다. LLM 응답이 이 규칙을 어기면 `invoke`가 예외를 던지고 그래프가 멈춘다는 점도 함께 알아 두어야 한다.
+- `WorkflowState`: `retries`는 수정 Plan으로 다시 실행한 횟수, `max_retries`는 그 한도다. `action`과 `reason`은 Replanner의 마지막 판단이다.
+- `misordered_initial_plan`: 순서 오류를 재현하기 위해 일부러 틀린 Plan을 돌려준다. LLM을 호출하지 않는다.
+- `require_api_key`는 이 폴더의 노트북과 모듈 어디에서도 호출하지 않는다.
+
+**재계획 루프 그래프**
+
+03 노트북은 Planner, Executor, Validator, Replanner 네 노드를 하나의 그래프로 연결한다. 아래는 노트북의 코드 셀을 순서대로 이은 전체 코드다. 두 사례 모두 Replanner가 OpenAI를 호출한다.
+
+```python
+# 03_Replanner.ipynb
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from typing import Literal
+from langgraph.graph import START, END, StateGraph
+from component2 import WorkflowState, ReplanDecision, create_replanner_model, misordered_initial_plan
+from l_01_plan import generate_plan
+from l_02_executor import executor, validator
+from travel_domain import Plan, TripRequest, TASK_DESCRIPTIONS
+
+
+def planner(state: WorkflowState, plan_for_goal):
+    prompt = f"{state['goal']} 조건: {state['request'].model_dump()}"
+
+    # 계획 생성 함수 호출
+    plan = plan_for_goal(prompt)
+    print("첫 플랜:", plan.tasks)
+
+    # 다음 노드가 사용할 계획과 갱신할 경로 반환
+    return {
+        "plan": plan,
+        "path": state["path"] + ["planner"]
+    }
+
+
+def replanner(state: WorkflowState, decide_replan):
+    """실제 LLM이 실패 원인으로 retry or stop을 판단"""
+    print("재계획 전 검증 실패", state["validation"].failed_conditions)
+
+    decision = decide_replan(
+        "작업 누락이나 순서 오류를 수정해 해결할 수 있으면 retry와 수정 Plan을 반환하고, "
+        "예산처럼 Plan으로 해결할 수 없으면 stop을 반환하세요\n"
+        f"등록 Task: {TASK_DESCRIPTIONS}\n"
+        f"원래 요청: {state['request'].model_dump()}\n"
+        f"Plan: {state['plan']}\n"
+        f"조사 결과: {state['context']}\n"
+        f"일정 초안: {state['draft']}\n"
+        f"실패: {state['validation'].failed_conditions}"
+    )
+    print("재계획 판단", decision.action, decision.reason)
+
+    update = {
+        "action": decision.action,
+        "reason": decision.reason,
+        "path": state["path"] + ["replanner"]
+    }
+    # retry 일 때만 수정 plan을 반영, stop이면 기존 계획과 횟수는 유지한다
+    if decision.action == "retry":
+        assert decision.plan is not None
+        update["plan"] = decision.plan
+        update["retries"] = state["retries"] + 1
+
+    return update
+
+
+def after_validation(state: WorkflowState):
+    if state["validation"].passed:
+        return END
+    if state["retries"] >= state["max_retries"]:
+        return END
+    return "replanner"
+
+
+def after_replan(state: WorkflowState):
+    return "executor" if state["action"] == "retry" else END
+
+
+def build_workflow(plan_for_goal, decide_replan):
+    builder = StateGraph(WorkflowState)
+    builder.add_node("planner", lambda state: planner(state, plan_for_goal))
+    builder.add_node("executor", executor)
+    builder.add_node("validator", validator)
+    builder.add_node("replanner", lambda state: replanner(state, decide_replan))
+
+    builder.add_edge(START, "planner")
+    builder.add_edge("planner", "executor")
+    builder.add_edge("executor", "validator")
+    builder.add_conditional_edges("validator", after_validation)
+    builder.add_conditional_edges("replanner", after_replan)
+    return builder.compile()
+
+
+# 사례 1: 순서가 틀린 첫 Plan을 LLM Replanner가 고친다
+replan_model = create_replanner_model()
+first_request = TripRequest(weather="rain", people=3, budget=200_000, children=True)
+first_initial = {"goal":"아이와 갈 송파 하루 일정을 만들어줘", "request": first_request,
+                 "retries": 0, "max_retries": 2, "path": []}
+
+first_graph= build_workflow(misordered_initial_plan, replan_model.invoke)
+first_result=first_graph.invoke(first_initial, config={"recursion_limit": 20})
+
+print("마지막 Plan:", first_result["plan"].tasks)
+print("최종 보고서:", first_result["validation"].model_dump())
+print("재시도", first_result["retries"])
+
+# 사례 2: 예산 50,000원은 Plan을 고쳐도 해결되지 않는다
+low_request = TripRequest(weather="rain", people=3, budget=50_000, children=True)
+low_initial = {"goal":"아이와 갈 송파 하루 일정을 만들어줘", "request": low_request,
+                 "retries": 0, "max_retries": 2, "path": []}
+low_graph = build_workflow(generate_plan, replan_model.invoke)
+
+low_result = low_graph.invoke(low_initial, config = {"recursion_limit":20})
+
+print(low_result.get("action"), low_result.get("reason"))
+
+print("마지막 Plan:", low_result["plan"].tasks)
+print("최종 보고서:", low_result["validation"].model_dump())
+print("재시도", low_result["retries"])
+```
+
+코드의 흐름은 다음과 같다.
+
+- **함수 주입**: `planner`와 `replanner`는 State 외에 "계획을 만드는 함수"와 "재계획을 판단하는 함수"를 인자로 받는다. LangGraph 노드는 State 하나만 받으므로 `lambda state: planner(state, plan_for_goal)`로 감싸 등록한다. 덕분에 같은 그래프에 사례 1은 `misordered_initial_plan`, 사례 2는 `generate_plan`을 넣을 수 있다. `replan_model.invoke`에 괄호를 붙이지 않은 것은 지금 호출하지 않고 함수 자체를 넘기기 위해서다.
+- **Replanner 프롬프트**: 등록 Task 목록, 원래 요청, 현재 Plan, 조사 결과, 초안, 실패 이유를 모두 넣는다. LLM은 실패 이유만이 아니라 실제 조사 결과를 보고 판단한다.
+- **조건부 엣지**: `add_conditional_edges(노드, 함수)`는 노드가 끝난 뒤 함수가 반환한 노드 이름으로 이동한다. `after_validation`은 통과했거나 재시도 한도에 도달했으면 `END`, 아니면 `"replanner"`를 반환한다. `after_replan`은 `retry`면 `"executor"`, `stop`이면 `END`를 반환한다.
+- **Planner로 돌아가지 않는 이유**: Replanner가 이미 수정 Plan을 State에 넣었으므로 처음부터 다시 계획할 필요 없이 Executor부터 다시 실행한다.
+- **반복을 막는 두 장치**: `max_retries`는 수정 재실행 횟수의 업무 규칙이고, `recursion_limit`은 LangGraph가 실행할 수 있는 단계 수의 상한이다. LLM이 계속 `retry`를 골라도 `retries`가 2에 도달하면 `after_validation`이 종료시키고, 혹시 이 조건이 빠져도 20단계를 넘으면 LangGraph가 `GraphRecursionError`로 실행을 끊는다.
+- `executor`와 `validator`는 `LessonState`로 타입 힌트가 붙어 있지만 실제로 받는 State는 그래프를 만든 `WorkflowState`다. 두 노드가 읽는 키(`request`, `plan`, `path`, `context`, `draft`)가 `WorkflowState`에도 있으므로 그대로 동작한다. `Literal`, `ReplanDecision`, `Plan` import는 노트북에서 사용하지 않는다.
+
+**노트북에 저장된 실행 결과**
+
+사례 1의 결과다.
+
+```text
+첫 플랜: ['budget', 'destination', 'compose']
+재계획 전 검증 실패 ['budget Task의 실행 결과가 없습니다.', '조건을 만족하는 장소가 선택되지 않았습니다.']
+재계획 판단 retry 예산 조건을 만족하는 장소가 없으므로 예산을 재검토하고, 장소 후보를 다시 검색해야 합니다.
+마지막 Plan: ['requirements', 'weather', 'destination', 'budget', 'compose']
+최종 보고서: {'passed': True, 'failed_conditions': []}
+재시도 1
+```
+
+LLM은 `retry`를 고르고 `destination → budget` 순서가 들어간 수정 Plan을 냈다. 수정 Plan으로 다시 실행한 결과 검증을 통과했고, 재시도는 1회다. 결과를 읽을 때 두 가지를 구분해야 한다.
+
+- LLM이 남긴 `reason`은 "예산 조건을 만족하는 장소가 없으므로 예산을 재검토"라고 되어 있지만, 실제 원인은 예산이 아니라 `budget`이 `destination`보다 먼저 실행된 순서 오류다. 판단(`retry`)과 수정 Plan은 맞았지만 이유 설명은 정확하지 않다. 그래서 수정 Plan을 제안했다는 사실이 아니라 다시 실행한 뒤 Validator의 `passed=True`로 성공을 확인한다.
+- 수정 Plan에 추가된 `requirements`와 `weather`는 결과에 영향을 주지 않는다. `search_destinations`는 `context["weather"]`가 아니라 `request`를 직접 읽기 때문이다. 결과를 바꾼 것은 `destination`을 `budget` 앞으로 옮긴 부분이다.
+
+사례 2의 결과다.
+
+```text
+첫 플랜: ['destination', 'budget', 'compose']
+재계획 전 검증 실패 ['가장 저렴한 후보도 예상 비용 75,000원으로 예산 50,000원을 초과합니다.']
+재계획 판단 stop 예산 50,000원을 초과하는 모든 후보가 존재하여 조건을 만족하는 계획을 세울 수 없습니다.
+stop 예산 50,000원을 초과하는 모든 후보가 존재하여 조건을 만족하는 계획을 세울 수 없습니다.
+마지막 Plan: ['destination', 'budget', 'compose']
+최종 보고서: {'passed': False, 'failed_conditions': ['가장 저렴한 후보도 예상 비용 75,000원으로 예산 50,000원을 초과합니다.']}
+재시도 0
+```
+
+첫 Plan은 순서가 올바르지만 예산이 부족해 검증에 실패했다. LLM은 `stop`을 골랐으므로 `after_replan`이 `END`로 보내고, Plan과 `retries`는 바뀌지 않는다. 최종 상태의 `passed=False`와 실패 이유가 그대로 남아 있어 호출한 쪽이 "왜 일정을 만들지 못했는지" 알 수 있다.
+
+**LLM 없이 경로 확인하기**
+
+노트북은 실행 경로(`path`)를 출력하지 않는다. 그래프가 어떤 노드를 어떤 순서로 지나는지 보기 위해, LLM 대신 정해진 규칙으로 판단하는 함수를 넣은 설명용 예제를 만들어 직접 실행했다. 노드 연결과 분기 함수는 노트북과 같고, `fixed_plan`과 `rule_based_replan`만 LLM을 대신한다. Replanner 프롬프트도 규칙 판단에 필요한 Plan과 실패 이유만 남겼다. 아래 파일을 `travel_domain.py`, `component1.py`, `component2.py`, `l_01_plan.py`, `l_02_executor.py`와 같은 폴더에 두면 API 키 없이 실행된다.
+
+```python
+# replan_without_llm.py (설명용 예제)
+from langgraph.graph import START, END, StateGraph
+
+from component2 import WorkflowState, ReplanDecision, misordered_initial_plan
+from l_02_executor import executor, validator
+from travel_domain import Plan, TripRequest
+
+
+def fixed_plan(goal: str) -> Plan:
+    """LLM Planner 대신 올바른 순서의 Plan을 돌려준다."""
+    return Plan(goal=goal, tasks=["destination", "budget", "compose"],
+                success_criteria=["실내", "아이 동반 가능", "예산 이내"])
+
+
+def rule_based_replan(prompt: str) -> ReplanDecision:
+    """LLM Replanner 대신 실패 문장을 보고 규칙으로 판단한다."""
+    failures = prompt.split("실패:")[-1]
+    if "예산" in failures and "초과" in failures:
+        return ReplanDecision(action="stop", reason="예산 부족은 Plan 수정으로 해결할 수 없습니다.")
+    return ReplanDecision(action="retry", reason="destination 다음에 budget을 실행해야 합니다.",
+                          plan=fixed_plan("아이와 갈 송파 하루 일정을 만들어줘"))
+
+
+def planner(state: WorkflowState, plan_for_goal):
+    plan = plan_for_goal(f"{state['goal']} 조건: {state['request'].model_dump()}")
+    return {"plan": plan, "path": state["path"] + ["planner"]}
+
+
+def replanner(state: WorkflowState, decide_replan):
+    decision = decide_replan(
+        f"Plan: {state['plan']}\n"
+        f"실패: {state['validation'].failed_conditions}"
+    )
+    update = {"action": decision.action, "reason": decision.reason,
+              "path": state["path"] + ["replanner"]}
+    if decision.action == "retry":
+        update["plan"] = decision.plan
+        update["retries"] = state["retries"] + 1
+    return update
+
+
+def after_validation(state: WorkflowState):
+    if state["validation"].passed:
+        return END
+    if state["retries"] >= state["max_retries"]:
+        return END
+    return "replanner"
+
+
+def after_replan(state: WorkflowState):
+    return "executor" if state["action"] == "retry" else END
+
+
+def build_workflow(plan_for_goal, decide_replan):
+    builder = StateGraph(WorkflowState)
+    builder.add_node("planner", lambda state: planner(state, plan_for_goal))
+    builder.add_node("executor", executor)
+    builder.add_node("validator", validator)
+    builder.add_node("replanner", lambda state: replanner(state, decide_replan))
+    builder.add_edge(START, "planner")
+    builder.add_edge("planner", "executor")
+    builder.add_edge("executor", "validator")
+    builder.add_conditional_edges("validator", after_validation)
+    builder.add_conditional_edges("replanner", after_replan)
+    return builder.compile()
+
+
+cases = [
+    ("순서 오류", misordered_initial_plan, TripRequest(budget=200_000)),
+    ("예산 부족", fixed_plan, TripRequest(budget=50_000)),
+]
+for name, first_plan, request in cases:
+    graph = build_workflow(first_plan, rule_based_replan)
+    result = graph.invoke(
+        {"goal": "아이와 갈 송파 하루 일정을 만들어줘", "request": request,
+         "retries": 0, "max_retries": 2, "path": []},
+        config={"recursion_limit": 20},
+    )
+    print(f"[{name}]")
+    print("경로:", " -> ".join(result["path"]))
+    print("마지막 Plan:", result["plan"].tasks)
+    print("검증:", result["validation"].passed, result["validation"].failed_conditions)
+    print("판단:", result.get("action"), "/ 재시도:", result["retries"])
+```
+
+`TripRequest(budget=...)`의 나머지 값은 기본값인 비, 3명, 아이 동반이다. 직접 실행한 결과는 다음과 같다.
+
+```text
+[순서 오류]
+경로: planner -> executor -> budget -> destination -> compose -> validator -> replanner -> executor -> destination -> budget -> compose -> validator
+마지막 Plan: ['destination', 'budget', 'compose']
+검증: True []
+판단: retry / 재시도: 1
+[예산 부족]
+경로: planner -> executor -> destination -> budget -> compose -> validator -> replanner
+마지막 Plan: ['destination', 'budget', 'compose']
+검증: False ['가장 저렴한 후보도 예상 비용 75,000원으로 예산 50,000원을 초과합니다.']
+판단: stop / 재시도: 0
+```
+
+순서 오류 사례는 `replanner` 다음에 `planner`가 아니라 `executor`로 돌아가 수정 Plan을 실행하고, 두 번째 `validator`에서 통과해 끝난다. 예산 부족 사례는 `replanner`에서 `stop`을 받아 바로 끝난다.
+
+## ☘️ 예약 도구를 실행하기 전에 사람의 승인 받기
+
+**왜 실행 전에 멈추는가**
+
+장소 검색이나 비용 계산은 잘못돼도 다시 계산하면 되지만, 예약·결제·메일 발송처럼 외부 상태를 바꾸는 도구는 실행된 뒤에 되돌리기 어렵다. Human-in-the-loop(HITL)는 에이전트가 이런 도구를 호출하려는 순간 실행을 멈추고, 사람이 승인하거나 거절한 뒤 이어서 실행하게 하는 방식이다.
+
+LangChain의 `create_agent`는 LLM이 도구 호출을 결정하고, 도구를 실행하고, 결과를 다시 LLM에 넘기는 과정을 반복하는 에이전트를 만든다. 여기에 `HumanInTheLoopMiddleware`를 붙이면 LLM이 지정한 도구를 호출하겠다고 응답한 직후, 도구가 실행되기 전에 LangGraph의 `interrupt`로 그래프를 멈춘다.
+
+**04 노트북의 승인과 거절**
+
+04 노트북은 실제 예약 대신 파이썬 리스트에 한 건을 추가하는 모의 예약 도구를 쓴다. 노트북의 코드 셀을 순서대로 이은 전체 코드다. 에이전트의 모델 호출에 OpenAI API를 사용한다.
+
+```python
+# 04_Reservation_Approval.ipynb
+from dotenv import load_dotenv
+from langchain.agents import create_agent
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+from langchain.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+load_dotenv()
+
+reservations = []
+
+@tool
+def save_reservation(place: str, people: int):
+    """장소와 인원으로 모의 예약 한 건을 저장합니다"""
+    reservations.append({"place": place, "people": people})
+    return f"{place} {people}명 모의 예약을 저장했습니다."
+
+agent = create_agent(model=ChatOpenAI(model="gpt-4.1-mini", temperature=0),
+                     tools=[save_reservation],
+                     system_prompt= (
+                         "사용자가 장소와 인원을 명시해 예약을 요청하면 save_reservation을 한 번 호출하세요. "
+                         "도구 실행 결과에 따라 답하고, 거절되면 다시 호출하지 말고 거절됐다고 답하세요."
+                     ),
+                     middleware=[
+                            HumanInTheLoopMiddleware(
+                                interrupt_on={"save_reservation": {"allowed_decisions": ["approve", "reject"]}}
+                            )
+                    ],
+                    checkpointer=InMemorySaver(),
+                )
+
+# 1) 승인할 요청: 도구 실행 전에 멈추는지 확인
+approval_config = {"configurable": {"thread_id": "reservation-approve"}}
+
+approval_pending = agent.invoke(
+    {"messages": [{"role":"user", "content": "서울책보고 체험을 3명으로 예약해줘."}]},
+    config=approval_config
+)
+approval_interrupts = approval_pending.get("__interrupt__", ())
+
+if approval_interrupts:
+    request = approval_interrupts[0].value["action_requests"][0]
+    print("승인 대기", request["args"])
+
+print("저장 건수:", len(reservations))
+
+# 2) 같은 thread_id로 승인 결정을 넘겨 이어서 실행
+if approval_interrupts:
+    agent.invoke(
+        Command(resume={"decisions": [{"type": "approve"}]}),
+        config=approval_config  # 앞에서 멈춘 요청의 thread_id 사용
+    )
+print("예약 목록", reservations)
+
+# 3) 새 요청은 거절
+rejection_config = {"configurable": {"thread_id": "reservation-reject"}}
+rejection_pending = agent.invoke(
+    {"messages": [{"role": "user", "content":"서울책보고 체험을 2명으로 예약해줘"}]},
+    config=rejection_config
+)
+if rejection_pending.get("__interrupt__"):
+    agent.invoke(
+        Command(resume={"decisions": [{"type": "reject", "message": "이번 예약은 취소합니다."}]}),
+        config=rejection_config
+    )
+    print("거절 후 예약 목록", reservations)
+else:
+    print("거절할 도구 요청이 업습니다.")
+```
+
+노트북에 저장된 실행 결과다. `load_dotenv()`의 반환값 `True`는 노트북 셀의 마지막 값이라 출력된 것이다.
+
+```text
+True
+승인 대기 {'place': '서울책보고 체험', 'people': 3}
+저장 건수: 0
+예약 목록 [{'place': '서울책보고 체험', 'people': 3}]
+거절 후 예약 목록 [{'place': '서울책보고 체험', 'people': 3}]
+```
+
+각 부분의 동작은 다음과 같다.
+
+- `interrupt_on`: 승인이 필요한 도구 이름과 허용할 결정을 지정한다. `save_reservation`에는 `approve`(그대로 실행)와 `reject`(실행하지 않음)만 허용했다. 이 버전에서 결정 종류는 이 둘 외에 인자를 고쳐 실행하는 `edit`, 도구 대신 사람이 결과를 돌려주는 `respond`가 있다.
+- `checkpointer=InMemorySaver()`: 멈춘 시점의 State를 저장하는 저장소다. 멈췄다가 이어서 실행하려면 그 사이의 대화와 도구 호출 정보가 어딘가에 남아 있어야 하므로 HITL에는 체크포인터가 필요하다.
+- `thread_id`: 체크포인터에서 어떤 실행을 이어갈지 구분하는 키다. 승인 요청과 거절 요청이 서로 다른 `thread_id`를 쓰므로 두 대화는 섞이지 않는다.
+- 첫 `invoke`: LLM이 `save_reservation(place="서울책보고 체험", people=3)`을 호출하려는 순간 멈춘다. 반환된 딕셔너리의 `"__interrupt__"` 키에 승인 요청이 들어 있고, `value["action_requests"][0]["args"]`에서 도구 인자를 읽을 수 있다. 도구가 아직 실행되지 않았으므로 저장 건수는 0이다.
+- `Command(resume=...)`: 멈춘 그래프에 사람의 결정을 전달하며 이어서 실행한다. `decisions` 리스트는 멈춘 도구 호출과 같은 순서로 결정을 담는다. `approve`를 넘기면 도구가 실행되어 예약 목록에 한 건이 추가된다.
+- `reject`: 도구를 실행하지 않고, 거절 이유(`message`)를 담은 도구 결과를 LLM에 넘긴다. 그래서 2명 예약은 목록에 추가되지 않고 3명 예약 한 건만 남는다.
+
+저장된 결과에서 장소가 `서울책보고`가 아니라 `서울책보고 체험`으로 들어간 점도 볼 수 있다. 도구 인자는 LLM이 사용자 문장에서 뽑아낸 값이므로, 사람이 승인하기 전에 인자를 확인하는 단계가 의미가 있다. 장소명을 고쳐 실행하려면 `allowed_decisions`에 `"edit"`를 추가하고 수정한 인자를 넘기면 된다.
+
+노트북은 승인·거절 뒤 `invoke`의 반환값을 출력하지 않으므로, 에이전트의 마지막 답변 문장은 저장된 결과에 없다.
+
+**버전에 따라 달라지는 부분**
+
+설치된 `langchain 1.5.2`의 `HumanInTheLoopMiddleware`를 확인하면 기본 `interrupt_mode`는 `"batched"`다. 한 번의 모델 응답에 포함된 승인 대상 도구 호출을 하나의 interrupt로 묶고, `value["action_requests"]`에 목록으로 담는다. 그래서 `Command(resume={"decisions": [...]})`처럼 결정을 리스트로 넘긴다. 같은 소스의 docstring에는 도구 호출마다 따로 멈추는 `"per_call"` 모드가 다음 메이저 릴리스에서 기본값이 될 예정이라고 적혀 있다. 그 모드에서는 interrupt 값의 형식과 `resume`에 넘기는 형식(interrupt id별 단일 결정)이 달라지므로, 버전을 올릴 때 이 코드를 다시 확인해야 한다. 자세한 내용은 [LangChain Human-in-the-loop 문서](https://docs.langchain.com/oss/python/langchain/human-in-the-loop)를 참고한다.
+
+같은 흐름은 도구 호출을 미리 정해 둔 가짜 모델로도 확인했다. 승인 전 저장 건수 0, 승인 후 한 건 추가, 거절 시 도구가 실행되지 않고 `User rejected the tool call for save_reservation with reason: 이번 예약은 취소합니다.` 형식의 도구 메시지가 LLM에 전달되는 것을 확인했다.

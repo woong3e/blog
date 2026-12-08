@@ -1,0 +1,1325 @@
+---
+title: Agentic
+date: '2026-12-03'
+tags: ['TIL', 'python', 'langchain', 'langgraph', 'agent']
+draft: false
+summary: 조건문으로 작업을 고르는 Workflow와 모델이 도구를 요청하는 Agent를 비교하고, Tool 입력 계약, ReAct 반복, 대화 기록을 Tool 인자로 쓰는 메모리를 정리했다. 결과 코드와 시도 횟수로 재시도·Fallback·Handoff를 고르는 안전 규칙을 실제 Agent 그래프에 guard 노드로 연결했다.
+---
+
+[소스코드: Update 12_ai-agent/09_Agentic lecture materials](https://github.com/woong3e/sesac_lecture/commit/33c2eb8c05ecab8a085f69ea4f6e0d6387fcb9c7)
+
+# 🍀 2026-12-03 / Agentic
+
+Agent는 모델이 어떤 도구를 쓸지 스스로 요청하고, 프로그램이 그 도구를 실행해 결과를 다시 모델에게 돌려주는 반복 구조다. 이 글은 도구의 입력 계약에서 시작해 ReAct 반복, 대화 기억, 그리고 반복이 끝없이 이어지거나 잘못된 방향으로 가지 않게 막는 안전 규칙까지 차례로 정리한다.
+
+## ☘️ 먼저 설명해보세요
+
+아래 질문을 자신의 말로 설명해보자. 설명할 수 있는 내용은 넘어가고, 막히는 내용은 `답 확인`으로 이동해 복습한다.
+
+1. Workflow와 Agent에서 다음에 실행할 작업은 각각 누가 정하나요? 키워드 조건문으로 만든 Workflow가 어떤 질문에서 잘못 동작할 수 있는지도 설명해보세요. → [답 확인](#️-workflow와-agent는-누가-다음-작업을-고르는가)
+2. 필수 인자를 빠뜨린 호출과 인원이 0명인 호출은 Tool 실행의 어느 단계에서 각각 실패하나요? 입력 스키마와 업무 함수의 책임을 나누는 이유도 설명해보세요. → [답 확인](#️-tool-계약과-실제-도구-호출-추적)
+3. Agent 실행 기록에서 모델의 도구 요청과 실제 실행 결과를 어떻게 짝지을 수 있나요? 도구 이름만 비교해 PASS가 나왔을 때 무엇이 아직 확인되지 않았는지도 설명해보세요. → [답 확인](#️-tool-계약과-실제-도구-호출-추적)
+4. ReAct 그래프에서 agent 노드와 tools 노드는 어떤 조건으로 반복하고 언제 끝나나요? 첫 검색이 실패한 뒤 모델이 다음 행동을 고르는 근거는 무엇인가요? → [답 확인](#️-react-도구-결과를-읽고-다음-행동-고르기)
+5. 같은 문장 "내 조건에 맞는 장소를 추천해줘"를 두 번 보냈는데 Tool 인자의 예산이 달라진 이유는 무엇인가요? `thread_id`의 역할과 함께 설명해보세요. → [답 확인](#️-대화-기록을-다음-tool-인자로-쓰는-agent-메모리)
+6. 결과 코드와 시도 횟수로 재시도, Fallback, Handoff를 어떻게 고르나요? `recursion_limit`만으로 안전 규칙을 대신하면 안 되는 이유도 설명해보세요. → [답 확인](#️-재시도fallbackhandoff-안전-규칙)
+7. guard 노드는 도구 실행을 막는 장치인가요? 실제 Agent 그래프에서 도구 실행 전 검사와 실행 후 검사가 각각 어디에서 일어나는지 설명해보세요. → [답 확인](#️-실제-agent-그래프에-guard-연결하기)
+
+## ☘️ Workflow와 Agent는 누가 다음 작업을 고르는가
+
+**Workflow: 개발자가 경로를 정한다**
+
+Workflow는 개발자가 정한 조건과 순서대로 작업을 실행하는 흐름이다. 어떤 질문이 들어오면 어떤 함수를 부를지 코드에 미리 적혀 있다.
+
+Agent는 모델이 "이 도구를 이 인자로 실행해 달라"고 요청하고, 프로그램이 등록된 도구를 실행해 결과를 다시 모델에게 전달하는 흐름이다. 다음 작업을 고르는 주체가 개발자의 조건문에서 모델의 판단으로 옮겨 간다.
+
+먼저 Workflow 쪽을 확인한다. 아래 코드는 질문에 특정 키워드가 있는지 `any()`로 검사해 장소 검색과 예산 계산을 고른다. 두 조건이 `if`/`elif`가 아니라 독립된 `if` 두 개이므로, 장소와 예산이 모두 필요한 질문에서는 두 작업이 모두 실행된다. 원본 노트북은 도구와 질문 목록을 `workflow_comparison_support.py`에서 가져오는데, 여기서는 사용하는 정의를 그대로 한 파일로 모았다. 모델은 쓰지 않으므로 API 키 없이 실행된다.
+
+```python
+import re
+from dataclasses import dataclass
+
+from langchain_core.tools import tool
+
+QUESTIONS = [
+    ("장소", "비 오는 날 갈 실내 장소를 찾아줘"),
+    ("예산", "3명이 입장료 35000원, 식비 20000원씩 쓰면 얼마야?"),
+    ("도구 없음", "즐거운 여행이 되라고 인사해줘"),
+    ("복합 요청", "실내 장소를 찾고, 3명이 입장료 35000원과 식비 20000원씩 쓰는 예산도 계산해줘"),
+]
+
+
+@tool
+def search_destination(condition: str) -> str:
+    """여행 데이터에서 요청 조건에 맞는 장소를 검색"""
+    if "실내" in condition:
+        return (
+            "롯데월드 아쿠아리움: 실내, 입장료 35,000원\n"
+            "서울스카이: 실내, 입장료 31,000원"
+        )
+    if "무료" in condition or "산책" in condition:
+        return "석촌호수: 야외 산책, 무료"
+    return "검색 결과 없음"
+
+
+@tool
+def estimate_day_budget(request: str) -> str:
+    """하루 예산을 계산"""
+    values = re.findall(r"[+-]?\d+(?:,\d+)*", request)
+    if len(values) < 3:
+        return "계산에 필요한 인원, 입장료, 식비가 부족합니다."
+    budget_values = values[:3]
+    if any(not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)", value) for value in budget_values):
+        return "숫자 표기를 확인해 주세요. 예: 35000원 또는 35,000원."
+
+    travelers, ticket_price, meal_budget = (int(value.replace(",", "")) for value in budget_values)
+    if travelers < 1 or ticket_price < 0 or meal_budget < 0:
+        return "여행 인원은 1명 이상, 입장료와 식비는 0원 이상이어야 합니다."
+    total = travelers * (ticket_price + meal_budget)
+    return f"{travelers}명 하루 예산 비용: {total:,}원"
+
+
+@dataclass
+class WorkflowResult:
+    """개발자가 미리 정의한 workflow 실행 기록"""
+    path: list[str]
+    observations: list[str]
+    answer: str
+
+
+def write_answer(observations: list[str]) -> str:
+    """도구 결과를 안내문으로 정리한다. LLM 호출은 없다."""
+    return "\n".join(observations) if observations else "즐거운 여행 되세요!"
+
+
+def run_workflow(question: str) -> WorkflowResult:
+    needs_destination = any(word in question for word in ("장소", "실내", "관광지"))
+    needs_budget = any(word in question for word in ("비용", "예산", "얼마", "입장료", "계산"))
+
+    path: list[str] = []          # 실행한 작업 이름
+    observations: list[str] = []  # 도구가 돌려준 문자열
+
+    if needs_destination:
+        path.append("search_destination")
+        observations.append(search_destination.invoke({"condition": question}))
+    if needs_budget:
+        path.append("estimate_day_budget")
+        observations.append(estimate_day_budget.invoke({"request": question}))
+
+    path.append("write_answer")
+    answer = write_answer(observations)
+    return WorkflowResult(path=path, observations=observations, answer=answer)
+
+
+for label, question in QUESTIONS:
+    result = run_workflow(question)
+    print(f"[{label}] path={result.path}")
+    print(result.answer)
+    print()
+```
+
+`@tool` 데코레이터는 일반 함수를 LangChain의 Tool 객체로 감싼다. Tool 객체는 `invoke(딕셔너리)`로 실행하며, 딕셔너리의 키가 함수 매개변수 이름에 맞춰 전달된다. `estimate_day_budget`은 정규식으로 질문에서 숫자 세 개를 순서대로 꺼내 인원, 입장료, 식비로 해석한다.
+
+직접 실행한 결과다. 노트북에 저장된 실행 결과와 경로·반환 문자열이 같다.
+
+```text
+[장소] path=['search_destination', 'write_answer']
+롯데월드 아쿠아리움: 실내, 입장료 35,000원
+서울스카이: 실내, 입장료 31,000원
+
+[예산] path=['estimate_day_budget', 'write_answer']
+3명 하루 예산 비용: 165,000원
+
+[도구 없음] path=['write_answer']
+즐거운 여행 되세요!
+
+[복합 요청] path=['search_destination', 'estimate_day_budget', 'write_answer']
+롯데월드 아쿠아리움: 실내, 입장료 35,000원
+서울스카이: 실내, 입장료 31,000원
+3명 하루 예산 비용: 165,000원
+```
+
+**조건문 Workflow의 한계**
+
+Workflow는 실행 경로를 예측하기 쉽다. 같은 질문은 항상 같은 경로를 탄다. 대신 개발자가 예상한 표현에만 반응한다. 예를 들어 위 `estimate_day_budget`에 "2026년에 3명이 입장료 35000원"을 넣으면 첫 숫자 2026을 인원으로 읽는다. 직접 실행해 확인한 결과다.
+
+```text
+2026명 하루 예산 비용: 70,916,078원
+```
+
+질문의 의미를 해석해 필요한 값만 골라 내는 일은 조건문과 정규식으로 다루기 어렵다. Agent는 이 해석을 모델에게 맡기고, 모델이 구조화된 인자로 도구를 요청하게 한다. 다만 이 예제의 Workflow가 모델 없이 동작한다고 해서 Workflow 안에서 모델을 쓸 수 없다는 뜻은 아니다. 핵심 차이는 모델 사용 여부가 아니라 다음 작업을 누가 고르느냐다.
+
+## ☘️ Tool 계약과 실제 도구 호출 추적
+
+**입력 스키마와 업무 함수의 책임 나누기**
+
+모델이 도구를 요청하려면 도구의 이름, 설명, 입력 형식을 알아야 한다. 이 세 가지를 Tool 계약이라고 부른다. 입력 형식은 Pydantic `BaseModel`로 선언한 입력 스키마(Schema)로 표현한다. 스키마는 어떤 필드가 어떤 타입으로 필요한지를 정의하고, `@tool(args_schema=...)`가 이 스키마를 함수와 연결한다.
+
+여기서 책임을 둘로 나눈다.
+
+- 입력 스키마: 필드가 있는지, 타입이 맞는지 같은 형식 검사
+- 일반 함수: 인원은 1명 이상, 가격은 음수 불가 같은 업무 규칙과 실제 계산
+
+업무 규칙을 일반 함수에 두면 Tool을 거치지 않고 함수를 직접 호출해도 같은 규칙이 적용된다. 아래 `travel_tools.py`는 이후 예제에서도 함께 사용한다.
+
+```python
+from langchain_core.tools import tool
+from pydantic import BaseModel, Field
+
+
+def calculate_day_budget(travelers: int, ticket_price: int, meal_budget: int) -> int:
+    """업무 규칙을 검사하고 하루 전체 예산을 계산하는 일반 함수"""
+    if travelers < 1:
+        raise ValueError("여행 인원은 1명 이상이어야 합니다.")
+    if ticket_price < 0 or meal_budget < 0:
+        raise ValueError("입장료와 식비는 0원 이상이어야 합니다.")
+    return travelers * (ticket_price + meal_budget)
+
+
+def find_destination(condition: str) -> str:
+    """요청 조건에 맞는 여행지를 검색하는 일반 함수"""
+    knowledge = {
+        "실내": "롯데월드 아쿠아리움, 서울스카이",
+        "무료": "석촌호수, 올림픽공원",
+        "산책": "석촌호수, 올림픽공원",
+    }
+    matches = [
+        value for key, value in knowledge.items() if key in condition or condition in key
+    ]
+    return "\n".join(matches) if matches else "검색 결과 없음"
+
+
+class BudgetInput(BaseModel):
+    """예산 계산 Tool의 입력 규칙(계약)"""
+    travelers: int = Field(description="여행 인원수")
+    ticket_price: int = Field(description="1인 기준 입장료")
+    meal_budget: int = Field(description="1인 기준 식비")
+
+
+@tool(args_schema=BudgetInput)
+def estimate_day_budget(travelers: int, ticket_price: int, meal_budget: int) -> int:
+    """인원수와 1인 비용을 사용하여 여행자의 하루 전체 예산을 계산"""
+    return calculate_day_budget(travelers, ticket_price, meal_budget)
+
+
+class DestinationInput(BaseModel):
+    condition: str = Field(min_length=1, description="원하는 장소 조건: 실내, 무료 또는 산책")
+
+
+@tool(args_schema=DestinationInput)
+def search_destination(condition: str) -> str:
+    """요청 조건에 맞는 여행지를 검색"""
+    return find_destination(condition)
+```
+
+`Field(description=...)`의 설명은 모델이 각 인자에 무엇을 넣어야 하는지 판단하는 데 쓰인다. `DestinationInput`의 `min_length=1`은 빈 문자열을 막는다. `find_destination`은 `condition in key`도 검사하므로 빈 문자열이 들어오면 모든 키에 일치해 버리는데, 스키마가 이를 함수 실행 전에 차단한다.
+
+아래 코드는 모델 없이 Tool 계약을 확인하고 직접 실행한다. `Tool.invoke()`는 등록된 함수를 실행할 뿐 모델 API를 호출하지 않는다.
+
+```python
+import json
+
+from pydantic import ValidationError
+
+from travel_tools import estimate_day_budget, search_destination
+
+# 1. 모델에게 전달될 Tool 계약: 이름, 설명, 입력 JSON Schema
+print(type(estimate_day_budget).__name__, estimate_day_budget.name)
+print(estimate_day_budget.description)
+print(json.dumps(estimate_day_budget.args_schema.model_json_schema(), ensure_ascii=False, indent=2))
+
+# 2. 정상 실행: 모델 없이 Tool을 직접 실행한다
+valid_args = {"travelers": 3, "ticket_price": 35000, "meal_budget": 20000}
+budget_value = estimate_day_budget.invoke(valid_args)
+print(type(budget_value).__name__, budget_value)
+print(search_destination.invoke({"condition": "실내"}))
+print(search_destination.invoke({"condition": "야간 천문대"}))
+
+# 3. 스키마 검증 실패: 함수 본문이 실행되기 전에 막힌다
+try:
+    estimate_day_budget.invoke({"travelers": 3, "ticket_price": 35000})
+except ValidationError as error:
+    print("입력 오류", error)
+
+# 4. 업무 규칙 위반: 스키마는 통과하고 함수 내부에서 막힌다
+try:
+    estimate_day_budget.invoke({"travelers": 0, "ticket_price": 35000, "meal_budget": 20000})
+except ValueError as error:
+    print("업무 오류", error)
+```
+
+직접 실행한 결과이며, 노트북에 저장된 실행 결과와 같다.
+
+```text
+StructuredTool estimate_day_budget
+인원수와 1인 비용을 사용하여 여행자의 하루 전체 예산을 계산
+{
+  "description": "예산 계산 Tool의 입력 규칙(계약)",
+  "properties": {
+    "travelers": {
+      "description": "여행 인원수",
+      "title": "Travelers",
+      "type": "integer"
+    },
+    "ticket_price": {
+      "description": "1인 기준 입장료",
+      "title": "Ticket Price",
+      "type": "integer"
+    },
+    "meal_budget": {
+      "description": "1인 기준 식비",
+      "title": "Meal Budget",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "travelers",
+    "ticket_price",
+    "meal_budget"
+  ],
+  "title": "BudgetInput",
+  "type": "object"
+}
+int 165000
+롯데월드 아쿠아리움, 서울스카이
+검색 결과 없음
+입력 오류 1 validation error for BudgetInput
+meal_budget
+  Field required [type=missing, input_value={'travelers': 3, 'ticket_price': 35000}, input_type=dict]
+    For further information visit https://errors.pydantic.dev/2.14/v/missing
+업무 오류 여행 인원은 1명 이상이어야 합니다.
+```
+
+- `@tool(args_schema=...)`로 만든 객체는 `StructuredTool`이다. 이름은 함수 이름, 설명은 docstring에서 온다.
+- JSON Schema의 `properties`는 필드 정보, `required`는 필수 키 목록이다. 모델에게는 이 형태로 계약이 전달된다.
+- `meal_budget`이 빠진 호출은 스키마 검증에서 `ValidationError`가 나고 함수 본문은 실행되지 않는다.
+- `travelers: 0`은 정수라서 스키마를 통과한다. 그 뒤 `calculate_day_budget` 안의 업무 규칙에서 `ValueError`가 난다.
+- "야간 천문대"는 입력 오류가 아니라 정상 실행의 결과 없음이다. 입력 오류와 결과 없음은 다른 상황으로 다뤄야 한다.
+
+**create_agent로 모델에 도구 연결하기**
+
+`create_agent()`는 모델과 Tool 목록을 연결한 실행기를 만든다. LangChain 1.x에서 제공하는 함수로, 이 글의 실행 환경은 `langchain 1.5.2`, `langchain-core 1.8.4`, `langchain-openai 1.8.5`, `langgraph 1.2.24`다. 실행 흐름은 다음과 같다.
+
+```text
+사용자 질문
+  → 모델: 도구 이름과 인자를 담은 요청(AIMessage.tool_calls)
+  → 프로그램: 등록된 함수를 실행하고 결과를 ToolMessage로 추가
+  → 모델: 도구 결과를 읽고 다음 요청 또는 최종 답변
+```
+
+모델은 도구를 직접 실행하지 않는다. 어떤 도구를 어떤 인자로 실행할지 요청만 하고, 실제 함수 실행은 프로그램이 맡는다. 요청과 결과는 `tool_call_id`로 짝을 짓는다. 모델의 요청 하나마다 ID가 붙고, 실행 결과인 `ToolMessage`의 `tool_call_id`에 같은 값이 들어간다.
+
+아래 코드는 장소 검색과 예산 계산이 모두 필요한 질문을 Agent에 보내고, 요청·결과·최종 답변을 추적한다. 실행하려면 같은 폴더의 `.env` 파일에 `OPENAI_API_KEY=발급받은_키`를 준비해야 한다.
+
+```python
+from dotenv import load_dotenv
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_openai import ChatOpenAI
+
+from travel_tools import estimate_day_budget, search_destination
+
+load_dotenv()  # .env의 OPENAI_API_KEY를 환경 변수로 읽는다
+
+model = ChatOpenAI(model="gpt-4.1-mini", temperature=0)
+agent = create_agent(
+    model=model,
+    tools=[estimate_day_budget, search_destination],
+    system_prompt="너는 여행 도우미이다. 필요한 경우에만 Tool을 사용한다. 복합 요청에는 필요한 Tool을 모두 사용한다.",
+)
+
+
+def extract_tool_names(messages: list) -> list[str]:
+    """여러 AIMessage에 나뉘어 생성된 Tool 이름을 모은다"""
+    names: list[str] = []
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        names.extend(tool_call["name"] for tool_call in message.tool_calls)
+    return names
+
+
+if __name__ == "__main__":
+    question = "실내 장소를 찾고, 3명이 입장료 35000원과 식비 20000원씩 쓰는 예산도 계산해줘"
+    expected_tools = ("search_destination", "estimate_day_budget")
+
+    agent_result = agent.invoke(
+        {"messages": [{"role": "user", "content": question}]},
+        config={"recursion_limit": 12},
+    )
+    messages = agent_result["messages"]
+
+    # 1. 모델이 만든 도구 요청을 모으고, 실행 결과는 tool_call_id로 찾을 수 있게 만든다
+    requests = []
+    for message in messages:
+        if isinstance(message, AIMessage):
+            requests.extend(message.tool_calls)
+    results_by_id = {
+        message.tool_call_id: message for message in messages if isinstance(message, ToolMessage)
+    }
+
+    # 2. 요청 하나마다 대응하는 실행 결과를 출력한다
+    for call in requests:
+        observation = results_by_id.get(call["id"])
+        print("요청:", call["name"], call["args"], call["id"])
+        print("대응 결과:", observation.status if observation else None, observation.content if observation else None)
+    print("마지막 답변:", messages[-1].content)
+
+    # 3. 기대한 도구 종류와 실제 요청한 도구 종류 비교(순서·횟수는 비교하지 않음)
+    actual_names = extract_tool_names(messages)
+    print("예상:", expected_tools, "실제:", actual_names)
+    print("도구 종류 일치:", set(expected_tools) == set(actual_names))
+```
+
+`invoke()`가 반환한 `messages`에는 사용자 메시지, 도구를 요청한 `AIMessage`, 실행 결과 `ToolMessage`, 최종 답변 `AIMessage`가 순서대로 쌓인다. `recursion_limit: 12`는 그래프가 실행할 수 있는 단계 수의 상한이다. `Agent.invoke()` 한 번 안에서도 모델 요청과 도구 실행이 여러 번 오갈 수 있기 때문에 상한을 둔다.
+
+아래는 노트북에 저장된 실행 결과다. 모델 응답이므로 다시 실행하면 문장과 호출 ID가 달라질 수 있다.
+
+```text
+요청: search_destination {'condition': '실내'} call_79cq9Z9gCrj5aRsYnpFFBc2l
+대응 결과: success 롯데월드 아쿠아리움, 서울스카이
+요청: estimate_day_budget {'travelers': 3, 'ticket_price': 35000, 'meal_budget': 20000} call_j4z9d3fAooNhilpVPI4zV1N6
+대응 결과: success 165000
+마지막 답변: 실내 장소로는 롯데월드 아쿠아리움과 서울스카이가 있습니다. 
+3명이 입장료 35000원과 식비 20000원씩 쓸 경우 하루 전체 예산은 165000원입니다. 
+더 필요한 정보가 있으면 알려주세요!
+예상: ('search_destination', 'estimate_day_budget') 실제: ['search_destination', 'estimate_day_budget']
+```
+
+모델은 질문 문장에서 숫자 세 개를 각각 `travelers`, `ticket_price`, `meal_budget`으로 나누어 요청했다. Workflow의 정규식이 하던 해석을 모델이 맡은 것이다.
+
+마지막 줄 `도구 종류 일치`는 노트북에 없던 출력이다. 노트북의 설명대로 기대 도구와 실제 도구를 집합으로 비교하는 코드를 추가했다. 저장된 결과의 두 목록으로 보면 `True`가 나온다. 이 비교는 순서와 호출 횟수를 보지 않는다. 그리고 이름이 맞았다는 것만 확인할 뿐, 인자가 올바른지, 실행이 성공했는지, 최종 답변이 도구 결과와 일치하는지는 따로 확인해야 한다.
+
+**노트북 코드의 들여쓰기 문제**
+
+노트북에서는 `results_by_id`를 만드는 줄이 `for message in messages:` 반복문 안에 들여쓰기되어 있었다.
+
+```python
+requests = []
+for message in messages:
+    if isinstance(message, AIMessage):
+        requests.extend(message.tool_calls)
+
+    results_by_id = {message.tool_call_id: message for message in messages if isinstance(message, ToolMessage)}
+```
+
+결과는 같지만 메시지 수만큼 같은 딕셔너리를 다시 만들고, `messages`가 비어 있으면 `results_by_id`가 정의되지 않아 `NameError`가 난다. 위 `agent_trace.py`처럼 반복문 밖으로 내어 한 번만 만드는 것이 의도에 맞다.
+
+## ☘️ ReAct: 도구 결과를 읽고 다음 행동 고르기
+
+**ReAct 그래프의 구조**
+
+ReAct(Reasoning + Acting)는 모델이 추론하고, 도구를 실행(Action)하고, 그 결과(Observation)를 읽은 뒤 다음 행동을 고르는 반복 방식이다. 앞의 `create_agent()`가 내부에서 하던 반복을 LangGraph의 `StateGraph`로 직접 만들어 보면 구조가 드러난다.
+
+```text
+START → agent ──(마지막 AI 메시지에 tool_calls 있음)──→ tools
+          ↑                                              │
+          └──────────────────────────────────────────────┘
+        agent ──(tool_calls 없음)──→ END
+```
+
+- `MessagesState`: `messages` 목록 하나를 가진 그래프 상태다. 노드가 `messages`를 반환하면 기존 목록을 덮어쓰지 않고 뒤에 이어 붙이는 병합 규칙을 가진다. 그래서 `call_model`은 새 AI 메시지 하나만 반환한다.
+- `bind_tools(tools, parallel_tool_calls=False)`: 모델에게 도구 계약을 연결하고, 한 응답 안에서 여러 도구를 동시에 요청하지 않게 한다. 다음 응답에서 다시 도구를 요청하는 것까지 막지는 않는다.
+- `ToolNode`: 마지막 AI 메시지의 도구 요청을 실행하고, 요청과 같은 ID를 붙인 `ToolMessage`를 만든다.
+- `tools_condition`: 마지막 AI 메시지에 도구 요청이 있으면 `"tools"`, 없으면 `"__end__"`를 반환한다. 그래서 ToolNode를 등록할 때 노드 이름을 `"tools"`로 맞춘다.
+
+**결과 코드와 힌트로 다음 행동 유도하기**
+
+검색 도구는 결과 문자열 맨 앞에 `FOUND` 또는 `NOT_FOUND`를 붙이고, 실패하면 `retry_hint`로 다음에 할 일을 알려 준다. 모델은 이 Observation을 읽고 재검색할지 답변할지 고른다.
+
+- `strict`: 조건 문자열 전체가 데이터의 키와 정확히 같아야 찾는다.
+- `broad`: 데이터 키의 단어 중 하나라도 조건에 들어 있으면 찾는다.
+
+아래는 `react_support.py`의 도구, 시스템 프롬프트, 추적 출력 함수와 노트북의 그래프 코드를 한 파일로 모은 것이다. `estimate_day_budget`은 앞의 `travel_tools.py`에서 가져온다. `.env`에 `OPENAI_API_KEY`가 필요하다.
+
+```python
+from typing import Literal
+
+from dotenv import load_dotenv
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+from pydantic import BaseModel, Field
+
+from travel_tools import estimate_day_budget
+
+load_dotenv()
+
+RECOVERY_QUESTION = "조용하고 자연을 느낄 수 있는 실내 장소를 찾아줘."
+CLARIFICATION_QUESTION = "3명 여행 예산을 계산해줘"
+
+
+class DestinationSearchInput(BaseModel):
+    condition: str = Field(description="사용자가 원하는 여행 장소 조건")
+    search_mode: Literal["strict", "broad"] = Field(
+        description="첫 검색은 strict, strict 결과가 NOT_FOUND이면 핵심 조건으로 broad재검색"
+    )
+
+
+@tool(args_schema=DestinationSearchInput)
+def destination_lookup(condition: str, search_mode: Literal["strict", "broad"]) -> str:
+    """송파 장소를 검색합니다. 실패 시 결과의 retry_hint를 참고해서 재검색하세요."""
+    exact_data = {
+        "실내": "롯데월드 아쿠아리움, 서울스카이",
+        "무료 산책": "석촌호수, 올림픽공원",
+        "전망": "서울스카이",
+    }
+
+    if search_mode == "strict":
+        exact_match = exact_data.get(condition.strip())
+        if exact_match:
+            return f"FOUND | mode=strict | places={exact_match}"
+        return (
+            "NOT_FOUND | mode=strict | reason=모든 조건의 정확한 일치 결과 없음 | "
+            "retry_hint=핵심 조건 하나로 broad 재검색"
+        )
+
+    broad_matches = [
+        places for keyword, places in exact_data.items()
+        if any(word in condition for word in keyword.split())
+    ]
+    if broad_matches:
+        unique_places = list(dict.fromkeys(broad_matches))
+        return f"FOUND | mode=broad | places={', '.join(unique_places)}"
+    return (
+        "NOT_FOUND | mode=broad | reason=핵심 조건으로도 결과 없음 | "
+        "retry_hint=사용자에게 조건 변경 요청"
+    )
+
+
+SYSTEM_PROMPT = (
+    "너는 여행 도우미다. 다음 규칙을 지켜라.\n"
+    "1. 장소 검색의 첫 호출은 사용자의 조건 전체를 condition에 넣고 search_mode='strict'를 사용한다.\n"
+    "2. strict Observation이 NOT_FOUND이면 retry_hint를 읽고 핵심 조건 하나로 search_mode='broad'를 한 번 호출한다.\n"
+    "3. broad도 NOT_FOUND이면 더 호출하지 말고 사용자에게 조건 변경을 요청한다.\n"
+    "4. 예산 계산에 인원, 입장료, 식비 중 하나라도 없으면 값을 추측하거나 Tool을 호출하지 말고 사용자에게 질문한다.\n"
+    "5. FOUND Observation을 받은 뒤에만 장소를 추천한다."
+)
+
+tools = [destination_lookup, estimate_day_budget]
+model_with_tools = ChatOpenAI(model="gpt-4.1-mini", temperature=0).bind_tools(
+    tools, parallel_tool_calls=False
+)
+
+
+def call_model(state: MessagesState):
+    """현재 대화와 Tool 결과를 모델에 보내고, 새로 만든 AI 메시지만 반환한다"""
+    response = model_with_tools.invoke([SystemMessage(content=SYSTEM_PROMPT), *state["messages"]])
+    return {"messages": [response]}
+
+
+builder = StateGraph(MessagesState)
+builder.add_node("agent", call_model)
+builder.add_node("tools", ToolNode(tools))  # tools_condition의 기본 이동 대상 이름이 "tools"
+builder.add_edge(START, "agent")
+builder.add_conditional_edges("agent", tools_condition)
+builder.add_edge("tools", "agent")
+react_graph = builder.compile()
+
+
+def print_react_trace(messages: list) -> None:
+    """Action(도구 요청), Observation(도구 결과), Final Answer를 순서대로 출력한다"""
+    print("\n[ReAct 실행 추적]")
+    action_number = 0
+    observation_number = 0
+    for message in messages:
+        if isinstance(message, AIMessage) and message.tool_calls:
+            for tool_call in message.tool_calls:
+                action_number += 1
+                print(f"Action {action_number}")
+                print("  Tool:", tool_call["name"])
+                print("  인자:", tool_call["args"])
+                print("  tool_call_id:", tool_call["id"])
+            continue
+        if isinstance(message, ToolMessage):
+            observation_number += 1
+            print(f"Observation {observation_number}")
+            print("  Tool:", message.name)
+            print("  결과:", message.content)
+            print("  tool_call_id:", message.tool_call_id)
+            continue
+        if isinstance(message, AIMessage):
+            print("Final Answer")
+            print("  내용:", message.content)
+
+
+if __name__ == "__main__":
+    for question in (RECOVERY_QUESTION, CLARIFICATION_QUESTION):
+        result = react_graph.invoke(
+            {"messages": [{"role": "user", "content": question}]},
+            config={"recursion_limit": 10},
+        )
+        print_react_trace(result["messages"])
+```
+
+`call_model`의 `[SystemMessage(...), *state["messages"]]`에서 `*`는 저장된 메시지 목록을 펼쳐 시스템 메시지 뒤에 개별 원소로 이어 붙인다. 시스템 메시지는 상태에 저장하지 않고 모델을 호출할 때마다 앞에 붙인다.
+
+**실행 기록 읽기**
+
+아래는 노트북에 저장된 실행 결과다.
+
+```text
+[ReAct 실행 추적]
+Action 1
+  Tool: destination_lookup
+  인자: {'condition': '조용하고 자연을 느낄 수 있는 실내 장소', 'search_mode': 'strict'}
+  tool_call_id: call_jK2IJu3w7LmXesBau3pU48W8
+Observation 1
+  Tool: destination_lookup
+  결과: NOT_FOUND | mode=strict | reason=모든 조건의 정확한 일치 결과 없음 | retry_hint=핵심 조건 하나로 broad 재검색
+  tool_call_id: call_jK2IJu3w7LmXesBau3pU48W8
+Action 2
+  Tool: destination_lookup
+  인자: {'condition': '자연', 'search_mode': 'broad'}
+  tool_call_id: call_2wizQgKBTkUoC8PI6E72qnt9
+Observation 2
+  Tool: destination_lookup
+  결과: NOT_FOUND | mode=broad | reason=핵심 조건으로도 결과 없음 | retry_hint=사용자에게 조건 변경 요청
+  tool_call_id: call_2wizQgKBTkUoC8PI6E72qnt9
+Final Answer
+  내용: 조용하고 자연을 느낄 수 있는 실내 장소를 송파구에서 찾기 어렵습니다. 다른 조건으로 변경하거나 추가하고 싶은 조건이 있나요?
+
+[ReAct 실행 추적]
+Final Answer
+  내용: 여행 예산 계산을 위해 몇 가지 정보가 더 필요합니다.
+1. 1인 기준 입장료는 얼마인가요?
+2. 1인 기준 식비는 얼마인가요?
+```
+
+첫 번째 질문의 흐름은 다음과 같다.
+
+1. 모델이 조건 전체를 `strict`로 검색한다. 정확히 일치하는 키가 없어 `NOT_FOUND`와 `retry_hint`가 돌아온다.
+2. 모델이 힌트를 읽고 핵심 조건 하나를 골라 `broad`로 다시 검색한다. 이때 고른 단어가 `자연`이었다.
+3. 검색 데이터의 키는 `실내`, `무료 산책`, `전망`뿐이라 `자연`은 어느 키와도 맞지 않는다. 다시 `NOT_FOUND`가 돌아온다.
+4. 시스템 프롬프트의 3번 규칙대로 모델은 더 호출하지 않고 사용자에게 조건 변경을 요청한다.
+
+두 번째 질문 "3명 여행 예산을 계산해줘"에는 입장료와 식비가 없다. 모델은 4번 규칙대로 값을 추측하지 않고, 도구도 호출하지 않은 채 되물었다. Action이 하나도 없이 Final Answer만 남은 것이 그 증거다.
+
+**의도와 실제 동작의 차이**
+
+이 예제가 보여 주려던 흐름은 "strict 실패 → broad 성공"이다. `react_support.py`의 검증 함수 `analyze_recovery`도 검색 모드가 `['strict', 'broad']`이고 결과가 `['NOT_FOUND', 'FOUND']`일 때만 PASS로 판정한다. 저장된 실행은 두 번째 결과가 `NOT_FOUND`이므로 이 기준으로는 PASS가 아니다.
+
+도구 자체는 정상이다. 같은 도구를 모델 없이 직접 호출해 보면 차이가 보인다. 아래는 설명을 위해 추가한 예제다. `react_graph.py`를 import하면 `ChatOpenAI` 객체가 만들어지므로 `OPENAI_API_KEY`가 필요하지만, 모델 API는 호출하지 않는다.
+
+```python
+from react_graph import destination_lookup
+
+print(destination_lookup.invoke({"condition": "자연", "search_mode": "broad"}))
+print(destination_lookup.invoke({"condition": "실내", "search_mode": "broad"}))
+```
+
+```text
+NOT_FOUND | mode=broad | reason=핵심 조건으로도 결과 없음 | retry_hint=사용자에게 조건 변경 요청
+FOUND | mode=broad | places=롯데월드 아쿠아리움, 서울스카이
+```
+
+직접 실행해 확인한 결과다. 모델이 "핵심 조건"으로 `실내`를 골랐다면 찾았을 것이다. 무엇이 핵심인지는 모델이 판단하는데, 모델은 데이터에 어떤 키가 있는지 모른다. 재검색 성공률을 높이려면 도구 설명이나 `condition`의 `description`에 검색 가능한 조건(실내, 무료 산책, 전망)을 적어 두는 방법을 생각할 수 있다. 이 개선안은 실제 모델로 실행해 확인하지는 않았다.
+
+이처럼 ReAct는 다음 행동을 모델이 고르므로, 프롬프트에 규칙을 적어도 매번 같은 경로를 탄다고 보장할 수 없다. 반복 횟수나 종료 조건처럼 반드시 지켜야 하는 규칙은 뒤에서 볼 안전 규칙처럼 코드로 강제한다.
+
+## ☘️ 대화 기록을 다음 Tool 인자로 쓰는 Agent 메모리
+
+**체크포인터와 thread_id**
+
+모델은 이전 요청을 기억하지 않는다. 대화를 이어 가려면 프로그램이 이전 메시지를 저장해 두었다가 다음 요청 때 함께 보내야 한다. LangGraph에서는 이 역할을 체크포인터(checkpointer)가 맡는다. 체크포인터는 그래프 실행이 끝날 때의 상태를 저장하고, 같은 `thread_id`로 다시 실행하면 저장된 상태에 새 메시지를 이어 붙인다.
+
+- `InMemorySaver()`: 상태를 파이썬 프로세스 메모리에 보관한다. 프로그램이나 노트북 커널을 다시 시작하면 기록이 사라진다.
+- `config={"configurable": {"thread_id": "student-1"}}`: 어떤 대화 기록을 이어 쓸지 정하는 키다. 다른 `thread_id`는 다른 대화로 취급된다.
+
+이 예제가 확인하려는 것은 단순히 "대화를 기억하는가"가 아니라, 앞에서 말한 조건이 다음 Tool 호출의 실제 인자로 들어가는가다. 추천 도구는 이름, 동행인, 최대 예산을 받아 예산 이하의 장소만 돌려준다.
+
+아래는 `agent_memory_support.py`의 도구, 시스템 프롬프트, 출력 함수와 노트북 코드를 한 파일로 모은 것이다. 출력 함수는 지원 모듈에서 나뉘어 있던 `extract_tool_calls`, `final_answer`의 내용을 함수 안으로 합쳤고 동작은 같다. `.env`에 `OPENAI_API_KEY`가 필요하다.
+
+```python
+from dotenv import load_dotenv
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+PROFILE_MESSAGE = "내 이름은 수진이고 아이와 여행해. 전체 예산은 20만원이야."
+RECOMMENDATION_QUESTION = "내 조건에 맞는 장소를 추천해줘."
+BUDGET_UPDATE = "전체 예산을 15만원으로 변경해줘"
+
+
+class RecommendationInput(BaseModel):
+    traveler_name: str = Field(description="이전 대화에서 확인한 여행자 이름")
+    companion: str = Field(description="이전 대화에서 확인한 동행인")
+    max_budget: int = Field(description="이전 대화에서 확인한 전체 예산 상한(원)")
+
+
+@tool(args_schema=RecommendationInput)
+def recommend_destination(traveler_name: str, companion: str, max_budget: int) -> str:
+    """여행자 이름, 동행인, 전체예산이 모두 있을 때 송파 장소를 추천합니다."""
+    options = [
+        ("롯데월드 아쿠아리움", 180000, "아이와 함께 방문하기 좋은 실내 장소"),
+        ("송파책박물관", 120000, "아이와 함께 둘러볼 수 있는 실내 장소"),
+        ("석촌호수", 50000, "가볍게 산책할 수 있는 야외 장소"),
+    ]
+    affordable = [
+        f"{name}: 수업용 예상 비용 {cost:,}원, {reason}"
+        for name, cost, reason in options
+        if cost <= max_budget
+    ]
+    if not affordable:
+        return f"{traveler_name}님의 예산 {max_budget:,}원 이하 추천 결과가 없습니다."
+    return f"{traveler_name}님과 {companion}조건의 추천 결과\n" + "\n".join(affordable)
+
+
+SYSTEM_PROMPT = (
+    "너는 여행 도우미다. 다음 규칙을 지켜라.\n"
+    "1. 사용자가 장소 추천을 요청할 때만 recommend_destination을 호출한다.\n"
+    "2. 현재 Thread의 대화에서 가장 최근 이름, 동행인, 전체 예산을 찾는다.\n"
+    "3. 세 정보가 모두 있을 때만 Tool을 호출한다.\n"
+    "4. 정보가 하나라도 없으면 값을 추측하지 말고 사용자에게 질문한다.\n"
+    "5. 사용자가 정보를 수정하면 가장 최근 값을 사용한다."
+)
+
+
+def print_latest_turn(messages: list) -> None:
+    """누적 기록에서 마지막 사용자 메시지 이후만 골라 도구 요청·결과·답변을 출력한다"""
+    latest_turn = []
+    for message in reversed(messages):
+        latest_turn.append(message)
+        if isinstance(message, HumanMessage):
+            break
+    latest_turn.reverse()
+
+    calls = [
+        tool_call
+        for message in latest_turn
+        if isinstance(message, AIMessage)
+        for tool_call in message.tool_calls
+    ]
+    if not calls:
+        print("도구 요청: 없음")
+    for call in calls:
+        print("요청한 도구:", call["name"])
+        print("요청 인자:", call["args"])
+        for message in latest_turn:
+            if isinstance(message, ToolMessage) and message.tool_call_id == call["id"]:
+                print("도구 실행 결과:", message.content)
+
+    answer = "최종 AIMessage 없음"
+    for message in reversed(latest_turn):
+        if isinstance(message, AIMessage) and not message.tool_calls:
+            answer = str(message.content)
+            break
+    print("Agent 답변:", answer)
+
+
+memory_agent = create_agent(
+    model=ChatOpenAI(model="gpt-4.1-mini", temperature=0),
+    tools=[recommend_destination],
+    system_prompt=SYSTEM_PROMPT,
+    checkpointer=InMemorySaver(),
+)
+same_thread = {"configurable": {"thread_id": "student-1"}, "recursion_limit": 12}
+
+if __name__ == "__main__":
+    for user_message in (PROFILE_MESSAGE, RECOMMENDATION_QUESTION, BUDGET_UPDATE, RECOMMENDATION_QUESTION):
+        print(f"\n사용자: {user_message}")
+        turn_result = memory_agent.invoke(
+            {"messages": [{"role": "user", "content": user_message}]},
+            config=same_thread,
+        )
+        print_latest_turn(turn_result["messages"])
+
+    print("\n[저장된 사용자 메시지]")
+    saved_messages = memory_agent.get_state(same_thread).values["messages"]
+    for message in saved_messages:
+        if message.type == "human":
+            print(message.content)
+```
+
+`turn_result["messages"]`에는 이번 요청뿐 아니라 같은 thread에 쌓인 전체 기록이 들어 있다. `print_latest_turn`은 그중 마지막 `HumanMessage` 이후만 잘라 이번 차례에 일어난 일만 보여 준다. 출력 범위만 고를 뿐 저장된 기록이나 모델에 보내는 메시지는 바꾸지 않는다.
+
+**실행 결과: 같은 질문, 다른 인자**
+
+아래는 노트북에 저장된 실행 결과를 차례대로 모은 것이다. 노트북은 차례마다 셀을 나누어 실행했으므로 `사용자:` 줄과 `[저장된 사용자 메시지]` 제목은 위 파일의 출력 형식에 맞춰 덧붙였다.
+
+```text
+사용자: 내 이름은 수진이고 아이와 여행해. 전체 예산은 20만원이야.
+도구 요청: 없음
+Agent 답변: 여행자 이름은 수진, 동행인은 아이, 전체 예산은 20만원으로 확인했습니다. 여행지 추천을 원하시나요?
+
+사용자: 내 조건에 맞는 장소를 추천해줘.
+요청한 도구: recommend_destination
+요청 인자: {'traveler_name': '수진', 'companion': '아이', 'max_budget': 200000}
+도구 실행 결과: 수진님과 아이조건의 추천 결과
+롯데월드 아쿠아리움: 수업용 예상 비용 180,000원, 아이와 함께 방문하기 좋은 실내 장소
+송파책박물관: 수업용 예상 비용 120,000원, 아이와 함께 둘러볼 수 있는 실내 장소
+석촌호수: 수업용 예상 비용 50,000원, 가볍게 산책할 수 있는 야외 장소
+Agent 답변: 수진님과 아이와 함께 가기 좋은 장소로는 롯데월드 아쿠아리움(예상 비용 180,000원), 송파책박물관(예상 비용 120,000원), 석촌호수(예상 비용 50,000원)가 있습니다. 실내 장소를 원하시면 롯데월드 아쿠아리움이나 송파책박물관을, 야외 산책을 원하시면 석촌호수를 추천드립니다.
+
+사용자: 전체 예산을 15만원으로 변경해줘
+도구 요청: 없음
+Agent 답변: 전체 예산을 15만원으로 변경하였습니다. 다른 정보는 그대로 유지됩니다. 변경된 예산에 맞춰 장소 추천을 원하시나요?
+
+사용자: 내 조건에 맞는 장소를 추천해줘.
+요청한 도구: recommend_destination
+요청 인자: {'traveler_name': '수진', 'companion': '아이', 'max_budget': 150000}
+도구 실행 결과: 수진님과 아이조건의 추천 결과
+송파책박물관: 수업용 예상 비용 120,000원, 아이와 함께 둘러볼 수 있는 실내 장소
+석촌호수: 수업용 예상 비용 50,000원, 가볍게 산책할 수 있는 야외 장소
+Agent 답변: 전체 예산 15만원에 맞는 장소로는 송파책박물관(예상 비용 120,000원)과 석촌호수(예상 비용 50,000원)가 있습니다. 실내 활동을 원하시면 송파책박물관을, 야외 산책을 원하시면 석촌호수를 추천드립니다.
+
+[저장된 사용자 메시지]
+내 이름은 수진이고 아이와 여행해. 전체 예산은 20만원이야.
+내 조건에 맞는 장소를 추천해줘.
+전체 예산을 15만원으로 변경해줘
+내 조건에 맞는 장소를 추천해줘.
+```
+
+- 두 번째 차례의 질문에는 이름도 예산도 없다. 모델은 같은 thread의 첫 메시지를 읽고 `수진`, `아이`, `200000`을 인자로 만들었다. "20만원"을 정수 `200000`으로 바꾼 것도 모델이다.
+- 예산 변경 차례에서는 추천을 요청하지 않았으므로 시스템 프롬프트 1번 규칙대로 도구를 호출하지 않았다.
+- 네 번째 차례는 두 번째와 같은 문장이지만 `max_budget`이 `150000`이 되었고, 18만 원인 롯데월드 아쿠아리움이 빠졌다. 기록에 "15만원으로 변경" 문장이 추가되었고, 모델이 5번 규칙대로 가장 최근 값을 골랐기 때문이다.
+- 저장된 사용자 메시지를 보면 20만 원 문장이 지워지지 않았다. 체크포인터는 메시지를 추가할 뿐 예전 값을 수정하지 않는다. 최신 값을 고르는 판단은 모델이 기록 전체를 읽고 한다. `profile` 같은 구조화된 필드에 값을 따로 저장한 것이 아니다.
+
+도구 결과의 "수진님과 아이조건의"는 반환 문자열 `f"{traveler_name}님과 {companion}조건의 추천 결과"`에서 `}`와 `조건` 사이에 공백이 빠져 생긴 표기다. `{companion} 조건의`로 고치면 "아이 조건의"로 출력된다.
+
+## ☘️ 재시도·Fallback·Handoff 안전 규칙
+
+**결과 코드로 실패의 종류를 나누기**
+
+도구는 실패할 수 있다. 실패했을 때 무조건 다시 시도하면 같은 오류가 반복되거나 끝없이 돌 수 있고, 바로 포기하면 일시적인 오류에도 서비스가 멈춘다. 그래서 실패를 종류별로 나누고 다음 행동을 정한다.
+
+| 결과 코드 | 의미 | 다음 행동 |
+| --- | --- | --- |
+| `FOUND` | 성공 | 성공 종료 |
+| `NOT_FOUND`, `TIMEOUT` | 다시 시도하면 달라질 수 있는 실패 | 시도 횟수가 한도 미만이면 재시도 |
+| 재시도 가능 실패 + 한도 도달 | 자동 처리 실패 | Fallback: 대체 안내 후 종료 |
+| `AUTH_ERROR` | 다시 시도해도 같은 실패 | Handoff: 재시도 없이 담당자에게 넘김 |
+
+Fallback은 정상 경로가 실패했을 때 미리 정한 대체 응답으로 마무리하는 것이고, Handoff는 자동 처리를 멈추고 사람(담당자)에게 넘기는 것이다.
+
+이 판단을 모델의 프롬프트에 맡기면 앞의 ReAct 예제처럼 모델이 다르게 행동할 수 있다. 그래서 시도 횟수와 최신 결과를 그래프 상태에 기록하고, 조건 엣지(conditional edge)의 판단 함수가 다음 노드를 고르게 한다. 조건 엣지의 판단 함수는 상태를 바꾸지 않고 다음 노드 이름 문자열만 반환한다.
+
+**모델 없이 규칙만 확인하는 그래프**
+
+아래 예제는 외부 검색 대신 `simulated_results`에 미리 적어 둔 결과 코드를 차례로 꺼내 쓰는 노드로 규칙만 확인한다. 노트북은 `route_after_search`만 직접 작성하고 나머지는 `agent_safety_support.py`에서 가져오는데, 여기서는 사용하는 정의를 그대로 한 파일로 모았다. 결과 출력에 `관찰` 줄 하나를 추가했다. 모델을 쓰지 않으므로 API 키 없이 실행된다.
+
+```python
+from typing import Literal, TypedDict
+
+from langgraph.errors import GraphRecursionError
+from langgraph.graph import END, START, StateGraph
+
+ResultCode = Literal["NOT_RUN", "FOUND", "NOT_FOUND", "TIMEOUT", "AUTH_ERROR"]
+FinalStatus = Literal["running", "success", "fallback", "handoff"]
+
+RETRYABLE_RESULTS = {"NOT_FOUND", "TIMEOUT"}   # 다시 시도할 가치가 있는 실패
+NON_RETRYABLE_RESULTS = {"AUTH_ERROR"}         # 다시 시도해도 같은 결과인 실패
+
+
+class SafetyState(TypedDict):
+    attempts: int
+    max_attempts: int
+    simulated_results: list[ResultCode]
+    latest_result: ResultCode
+    observations: list[str]
+    status: FinalStatus
+    termination_reason: str
+    final_response: str
+
+
+def simulate_search_node(state: SafetyState) -> dict:
+    """외부 검색 결과를 미리 정한 결과 코드로 재현한다"""
+    attempt = state["attempts"] + 1
+    result_index = min(attempt - 1, len(state["simulated_results"]) - 1)
+    result = state["simulated_results"][result_index]
+    return {
+        "attempts": attempt,
+        "latest_result": result,
+        "observations": state["observations"] + [f"{attempt}번째 검색 결과: {result}"],
+    }
+
+
+def finalize_success(state: SafetyState) -> dict:
+    return {
+        "status": "success",
+        "termination_reason": "FOUND",
+        "final_response": f"{state['attempts']}번의 시도 후 조건에 맞는 장소를 찾았습니다.",
+    }
+
+
+def finalize_fallback(state: SafetyState) -> dict:
+    reason = "MAX_ATTEMPTS" if state["attempts"] >= state["max_attempts"] else "NO_USABLE_RESULT"
+    return {
+        "status": "fallback",
+        "termination_reason": reason,
+        "final_response": "자동 검색을 마칩니다. 조건을 확인하거나 담당자에게 문의해 주세요.",
+    }
+
+
+def finalize_handoff(state: SafetyState) -> dict:
+    return {
+        "status": "handoff",
+        "termination_reason": f"NON_RETRYABLE:{state['latest_result']}",
+        "final_response": "인증 문제로 자동 검색을 계속할 수 없습니다. 담당자 확인이 필요합니다.",
+    }
+
+
+def initial_state(simulated_results: list[ResultCode], max_attempts: int) -> SafetyState:
+    if max_attempts < 1:
+        raise ValueError("max_attempts는 1 이상이어야 합니다.")
+    if not simulated_results:
+        raise ValueError("simulated_results는 한 개 이상이어야 합니다.")
+    return {
+        "attempts": 0,
+        "max_attempts": max_attempts,
+        "simulated_results": simulated_results,
+        "latest_result": "NOT_RUN",
+        "observations": [],
+        "status": "running",
+        "termination_reason": "",
+        "final_response": "",
+    }
+
+
+def route_after_search(state: SafetyState):
+    """검색 결과의 재시도 가능 여부와 최대 횟수로 다음 노드 이름을 고른다"""
+    result = state["latest_result"]
+    if result == "FOUND":
+        return "finalize_success"
+    if result in NON_RETRYABLE_RESULTS:
+        return "finalize_handoff"
+    if result in RETRYABLE_RESULTS and state["attempts"] < state["max_attempts"]:
+        return "search_destination"
+    return "finalize_fallback"
+
+
+def build_safety_graph(route_selector):
+    builder = StateGraph(SafetyState)
+    builder.add_node("search_destination", simulate_search_node)
+    builder.add_node("finalize_success", finalize_success)
+    builder.add_node("finalize_fallback", finalize_fallback)
+    builder.add_node("finalize_handoff", finalize_handoff)
+
+    builder.add_edge(START, "search_destination")
+    builder.add_conditional_edges("search_destination", route_selector)
+    for final_node in ("finalize_success", "finalize_fallback", "finalize_handoff"):
+        builder.add_edge(final_node, END)
+    return builder.compile()
+
+
+def build_broken_graph():
+    """종료 조건을 빠뜨린 잘못된 그래프: 검색 노드가 자기 자신으로만 이어진다"""
+    builder = StateGraph(SafetyState)
+    builder.add_node("search_destination", simulate_search_node)
+    builder.add_edge(START, "search_destination")
+    builder.add_edge("search_destination", "search_destination")
+    return builder.compile()
+
+
+safe_graph = build_safety_graph(route_after_search)
+
+cases = [
+    ("실패 후 성공", ["NOT_FOUND", "FOUND"]),
+    ("계속 실패", ["NOT_FOUND", "TIMEOUT", "NOT_FOUND"]),
+    ("권한 오류", ["AUTH_ERROR"]),
+]
+for label, codes in cases:
+    result = safe_graph.invoke(initial_state(codes, max_attempts=3), config={"recursion_limit": 20})
+    print(f"\n[{label}]")
+    print(result["status"], result["attempts"], result["termination_reason"])
+    print("관찰", result["observations"])
+    print("안내", result["final_response"])
+
+try:
+    build_broken_graph().invoke(initial_state(["NOT_FOUND"], 3), config={"recursion_limit": 5})
+except GraphRecursionError:
+    print("\n종료 없는 반복을 실행 단계 상한이 차단했다")
+```
+
+판단 순서가 중요하다. 성공과 재시도 불가 오류를 먼저 확인하고, 재시도 가능한 실패일 때만 횟수를 본다. 어느 조건에도 해당하지 않으면 Fallback으로 끝난다. `simulate_search_node`는 `min()`으로 인덱스를 제한하므로, 준비된 결과보다 많이 시도하면 마지막 결과 코드를 반복해서 쓴다.
+
+직접 실행한 결과다. `관찰` 줄을 제외하면 노트북에 저장된 실행 결과와 같다.
+
+```text
+[실패 후 성공]
+success 2 FOUND
+관찰 ['1번째 검색 결과: NOT_FOUND', '2번째 검색 결과: FOUND']
+안내 2번의 시도 후 조건에 맞는 장소를 찾았습니다.
+
+[계속 실패]
+fallback 3 MAX_ATTEMPTS
+관찰 ['1번째 검색 결과: NOT_FOUND', '2번째 검색 결과: TIMEOUT', '3번째 검색 결과: NOT_FOUND']
+안내 자동 검색을 마칩니다. 조건을 확인하거나 담당자에게 문의해 주세요.
+
+[권한 오류]
+handoff 1 NON_RETRYABLE:AUTH_ERROR
+관찰 ['1번째 검색 결과: AUTH_ERROR']
+안내 인증 문제로 자동 검색을 계속할 수 없습니다. 담당자 확인이 필요합니다.
+
+종료 없는 반복을 실행 단계 상한이 차단했다
+```
+
+- 실패 후 성공: 1회차 `NOT_FOUND`는 재시도 대상이고 `1 < 3`이므로 다시 검색한다. 2회차 `FOUND`에서 성공 종료한다.
+- 계속 실패: 3회차가 끝나면 `attempts`가 3이 되어 `3 < 3`이 거짓이므로 Fallback으로 간다. `finalize_fallback`은 횟수가 한도에 닿았으므로 이유를 `MAX_ATTEMPTS`로 기록한다.
+- 권한 오류: `AUTH_ERROR`는 한도와 상관없이 1회 만에 Handoff로 끝난다.
+
+**recursion_limit은 최후의 차단 장치다**
+
+`build_broken_graph()`는 검색 노드가 자기 자신으로만 이어지고 END로 가는 길이 없는 잘못된 그래프다. `recursion_limit: 5`를 주면 5단계를 실행해도 끝나지 않을 때 LangGraph가 `GraphRecursionError`를 발생시킨다.
+
+`recursion_limit`은 업무 규칙을 대신하지 못한다. 어떤 실패가 재시도 대상인지, 몇 번까지 시도할지, 끝났을 때 사용자에게 무엇을 안내할지는 모른 채 예외만 던진다. 정상적인 그래프는 업무 조건으로 먼저 END에 도달해야 하고, `recursion_limit`은 그 조건을 빠뜨렸을 때를 대비한 마지막 안전망이다.
+
+이 상한을 직접 지정하는 습관도 중요하다. 설치된 `langgraph 1.2.24` 소스에서 기본값은 환경 변수 `LANGGRAPH_DEFAULT_RECURSION_LIMIT`가 없으면 10007이다. 상한을 주지 않으면 끝나지 않는 Agent 반복이 모델 호출을 수천 번 이어 갈 수 있다. 기본값은 버전에 따라 달라질 수 있으니 사용하는 버전의 소스나 [LangGraph 문서](https://docs.langchain.com/oss/python/langgraph/graph-api)를 확인한다.
+
+## ☘️ 실제 Agent 그래프에 guard 연결하기
+
+**guard: 도구 결과를 상태에 기록하고 다음 경로를 고르는 노드**
+
+이제 앞의 규칙을 실제 모델과 도구가 반복하는 그래프에 붙인다. ReAct 그래프는 `tools` 다음에 바로 `agent`로 돌아갔다. 여기서는 그 사이에 `guard` 노드를 넣어, 도구가 실행된 뒤 결과 코드와 시도 횟수를 상태에 기록하고 규칙에 따라 다음 노드를 고른다.
+
+```text
+START → agent ─┬─(도구 요청 1개, 한도 안, 아직 FOUND 아님)→ tools → guard
+               ├─(요청 없음 + FOUND)→ finalize_success → END
+               ├─(요청 없음 + 도구 실행 0회)→ finalize_clarification → END
+               └─(그 밖의 경우)→ finalize_fallback → END
+
+guard ─┬─(AUTH_ERROR)→ finalize_handoff → END
+       ├─(FOUND)→ agent  (도구를 막은 모델로 답변만 생성)
+       ├─(NOT_FOUND·TIMEOUT, 한도 미만)→ agent  (재검색)
+       └─(그 밖의 경우)→ finalize_fallback → END
+```
+
+검사는 두 곳에서 일어난다.
+
+- 도구 실행 전 검사 `route_after_agent`: 모델이 도구를 요청했을 때 실행을 허용할지 정한다. 이미 한도에 도달했거나, 이미 `FOUND`를 받았거나, 한 번에 여러 도구를 요청하면 실행하지 않고 Fallback으로 끝낸다.
+- 도구 실행 후 검사 `guard_tool_result`와 `route_after_guard`: 이미 실행된 결과를 기록하고 다음 경로를 고른다. guard는 앞선 실행을 취소하지 못한다. 실행 자체를 막는 일은 실행 전 검사의 몫이다.
+
+`AgentSafetyState`는 `MessagesState`를 상속해 `messages`에 안전 제어 필드(`attempts`, `max_attempts`, `latest_result`, `observations`, `status`, `termination_reason`, `final_response`)를 더한 상태다. `messages`만 이어 붙이는 병합 규칙을 갖고, 나머지 필드는 노드가 반환한 값으로 덮어쓴다. 그래서 `observations`는 `state["observations"] + [...]`로 새 목록을 만들어 반환한다.
+
+`FOUND`를 받은 뒤 `agent`로 돌아가면 `call_agent`는 `tool_choice="none"`으로 묶은 `answer_model`을 쓴다. 도구 목록은 알지만 도구를 요청하지 못하게 한 설정이라, 검색 결과를 설명하는 답변만 만든다.
+
+아래는 노트북에서 직접 작성한 `guard_tool_result`, `route_after_guard`와 `agent_safety_support.py`에서 이 그래프에 쓰는 정의를 한 파일로 모은 것이다. 이 그래프의 모델은 지원 모듈에 정해진 대로 `gpt-4o-mini`다. `.env`에 `OPENAI_API_KEY`가 필요하다.
+
+```python
+from typing import Literal
+
+from dotenv import load_dotenv
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
+from langchain_openai import ChatOpenAI
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+ResultCode = Literal["NOT_RUN", "FOUND", "NOT_FOUND", "TIMEOUT", "AUTH_ERROR"]
+FinalStatus = Literal["running", "success", "fallback", "handoff"]
+RETRYABLE_RESULTS = {"NOT_FOUND", "TIMEOUT"}
+
+
+# 1. 검색 도구: 결과 문자열의 맨 앞에 결과 코드를 붙여 반환한다
+class DestinationInput(BaseModel):
+    condition: str = Field(description="사용자가 원하는 여행 장소 조건")
+    search_mode: Literal["strict", "broad"] = Field(
+        description="첫 검색은 strict, 실패 후 핵심 조건 재검색은 broad"
+    )
+
+
+@tool(args_schema=DestinationInput)
+def destination_lookup(condition: str, search_mode: Literal["strict", "broad"]) -> str:
+    """장소를 검색하고 FOUND, NOT_FOUND, AUTH_ERROR 상태를 반환합니다."""
+    if "회원 전용" in condition:
+        return "AUTH_ERROR | 회원 전용 데이터 접근 권한 없음"
+    if search_mode == "strict":
+        return "NOT_FOUND | mode=strict | 정확히 일치하는 장소 없음 | retry_hint=핵심 조건 하나로 broad 재검색"
+
+    broad_data = {
+        "실내": "롯데월드 아쿠아리움, 서울스카이",
+        "무료": "석촌호수, 올림픽공원",
+        "산책": "석촌호수, 올림픽공원",
+    }
+    matches = [places for keyword, places in broad_data.items() if keyword in condition]
+    if matches:
+        return f"FOUND | mode=broad | places={', '.join(dict.fromkeys(matches))}"
+    return "NOT_FOUND | mode=broad | 핵심 조건으로도 결과 없음"
+
+
+# 2. 메시지 목록에 안전 제어 필드를 더한 상태
+class AgentSafetyState(MessagesState):
+    attempts: int
+    max_attempts: int
+    latest_result: ResultCode
+    observations: list[str]
+    status: FinalStatus
+    termination_reason: str
+    final_response: str
+
+
+def integrated_initial_state(question: str, max_attempts: int = 2) -> AgentSafetyState:
+    return {
+        "messages": [{"role": "user", "content": question}],
+        "attempts": 0,
+        "max_attempts": max_attempts,
+        "latest_result": "NOT_RUN",
+        "observations": [],
+        "status": "running",
+        "termination_reason": "",
+        "final_response": "",
+    }
+
+
+def find_latest_tool_message(messages: list) -> ToolMessage | None:
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage):
+            return message
+    return None
+
+
+def result_code_from_tool_message(message: ToolMessage) -> ResultCode:
+    """'NOT_FOUND | mode=...' 같은 문자열에서 첫 칸의 결과 코드만 꺼낸다"""
+    content = str(message.content).split("|", 1)[0].strip()
+    for result in ("AUTH_ERROR", "NOT_FOUND", "TIMEOUT", "FOUND"):
+        if content == result:
+            return result
+    return "NOT_RUN"
+
+
+# 3. 종료 노드: status, 종료 이유, 사용자에게 보여 줄 응답을 기록한다
+def finalize_agent_success(state: AgentSafetyState) -> dict:
+    return {"status": "success", "termination_reason": "FOUND",
+            "final_response": str(state["messages"][-1].content)}
+
+
+def finalize_agent_clarification(state: AgentSafetyState) -> dict:
+    return {"status": "fallback", "termination_reason": "MISSING_INPUT",
+            "final_response": str(state["messages"][-1].content)}
+
+
+def finalize_fallback(state: AgentSafetyState) -> dict:
+    reason = "MAX_ATTEMPTS" if state["attempts"] >= state["max_attempts"] else "NO_USABLE_RESULT"
+    return {"status": "fallback", "termination_reason": reason,
+            "final_response": "자동 검색을 마칩니다. 조건을 확인하거나 담당자에게 문의해 주세요."}
+
+
+def finalize_handoff(state: AgentSafetyState) -> dict:
+    return {"status": "handoff", "termination_reason": f"NON_RETRYABLE:{state['latest_result']}",
+            "final_response": "인증 문제로 자동 검색을 계속할 수 없습니다. 담당자 확인이 필요합니다."}
+
+
+# 4. 도구 실행 "전" 검사: 모델 응답을 보고 도구 실행을 허용할지 고른다
+def route_after_agent(state: AgentSafetyState) -> Literal[
+    "tools", "finalize_success", "finalize_fallback", "finalize_clarification"
+]:
+    last_message = state["messages"][-1]
+    if isinstance(last_message, AIMessage) and last_message.tool_calls:
+        if (
+            state["attempts"] >= state["max_attempts"]
+            or state["latest_result"] == "FOUND"
+            or len(last_message.tool_calls) != 1
+        ):
+            return "finalize_fallback"
+        return "tools"
+    if state["latest_result"] == "FOUND":
+        return "finalize_success"
+    if state["attempts"] == 0:
+        return "finalize_clarification"
+    return "finalize_fallback"
+
+
+# 5. 도구 실행 "후" 검사: 결과를 상태에 기록하고 다음 경로를 고른다
+def guard_tool_result(state: AgentSafetyState):
+    """ToolMessage를 읽고 시도 횟수와 최신 결과를 State에 기록합니다."""
+    latest_tool_message = find_latest_tool_message(state["messages"])
+    if latest_tool_message is None:
+        return {"latest_result": "NOT_RUN", "observations": state["observations"] + ["ToolMessage 없음"]}
+    attempt = state["attempts"] + 1
+    result = result_code_from_tool_message(latest_tool_message)
+    return {
+        "attempts": attempt,
+        "latest_result": result,
+        "observations": state["observations"] + [f"{attempt}번째 Tool 결과: {latest_tool_message.content}"],
+    }
+
+
+def route_after_guard(state: AgentSafetyState):
+    """업무 안전 규칙으로 Agent 재실행, Fallback, Handoff를 결정합니다."""
+    result = state["latest_result"]
+    if result == "AUTH_ERROR":
+        return "finalize_handoff"
+    if result == "FOUND":
+        return "agent"
+    if result in RETRYABLE_RESULTS and state["attempts"] < state["max_attempts"]:
+        return "agent"
+    return "finalize_fallback"
+
+
+# 6. 그래프 조립
+def build_integrated_agent_graph(guard_node, guard_route):
+    tools = [destination_lookup]
+    model = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    model_with_tools = model.bind_tools(tools, parallel_tool_calls=False)
+    # FOUND 이후에는 도구를 더 요청하지 못하게 막고 답변만 만들게 한다
+    answer_model = model.bind_tools(tools, tool_choice="none", parallel_tool_calls=False)
+
+    def call_agent(state: AgentSafetyState) -> dict:
+        selected_model = answer_model if state["latest_result"] == "FOUND" else model_with_tools
+        response = selected_model.invoke([
+            SystemMessage(content=(
+                "너는 여행 도우미다. 장소 검색 첫 호출은 사용자 조건 전체와 "
+                "search_mode='strict'를 사용한다. NOT_FOUND를 받으면 핵심 "
+                "조건 하나로 search_mode='broad'를 호출한다. FOUND를 받으면 "
+                "그 결과로 답하고, AUTH_ERROR를 받으면 추가 Tool을 호출하지 "
+                "않는다. 값을 임의로 만들지 않는다."
+            )),
+            *state["messages"],
+        ])
+        return {"messages": [response]}
+
+    builder = StateGraph(AgentSafetyState)
+    builder.add_node("agent", call_agent)
+    builder.add_node("tools", ToolNode(tools))
+    builder.add_node("guard", guard_node)
+    builder.add_node("finalize_success", finalize_agent_success)
+    builder.add_node("finalize_fallback", finalize_fallback)
+    builder.add_node("finalize_handoff", finalize_handoff)
+    builder.add_node("finalize_clarification", finalize_agent_clarification)
+
+    builder.add_edge(START, "agent")
+    builder.add_conditional_edges("agent", route_after_agent)
+    builder.add_edge("tools", "guard")
+    builder.add_conditional_edges("guard", guard_route)
+    for final_node in ("finalize_success", "finalize_fallback", "finalize_handoff", "finalize_clarification"):
+        builder.add_edge(final_node, END)
+    return builder.compile()
+
+
+def print_integrated_trace(state: AgentSafetyState) -> None:
+    action_number = 0
+    observation_number = 0
+    for message in state["messages"]:
+        if isinstance(message, AIMessage) and message.tool_calls:
+            for tool_call in message.tool_calls:
+                action_number += 1
+                print(f"Action {action_number}: {tool_call['name']} {tool_call['args']}")
+        if isinstance(message, ToolMessage):
+            observation_number += 1
+            print(f"Observation {observation_number}: {message.content}")
+    print("도구 실행 횟수:", state["attempts"])
+    print("도구 실행 한도:", state["max_attempts"])
+    print("최종 status:", state["status"])
+    print("종료 이유:", state["termination_reason"])
+    print("최종 응답:", state["final_response"])
+
+
+guard_graph = build_integrated_agent_graph(guard_tool_result, route_after_guard)
+
+if __name__ == "__main__":
+    for question in (
+        "조용하고 자연을 느낄 수 있는 실내 장소를 찾아줘",
+        "회원 전용 여행 장소를 찾아줘",
+        "반려동물 동반 숙박 장소를 찾아줘",
+    ):
+        print(f"\n[질문] {question}")
+        result = guard_graph.invoke(integrated_initial_state(question), config={"recursion_limit": 20})
+        print_integrated_trace(result)
+```
+
+`build_integrated_agent_graph(guard_tool_result, route_after_guard)`에는 함수를 괄호 없이 넘긴다. 함수를 호출한 결과가 아니라 함수 자체를 노드와 조건 엣지에 등록하기 위해서다.
+
+**실행 결과 읽기**
+
+아래는 노트북에 저장된 실행 결과를 질문 순서대로 모은 것이다. `[질문]` 줄은 위 파일의 출력 형식에 맞춰 덧붙였다.
+
+```text
+[질문] 조용하고 자연을 느낄 수 있는 실내 장소를 찾아줘
+Action 1: destination_lookup {'condition': '조용하고 자연을 느낄 수 있는 실내 장소', 'search_mode': 'strict'}
+Observation 1: NOT_FOUND | mode=strict | 정확히 일치하는 장소 없음 | retry_hint=핵심 조건 하나로 broad 재검색
+Action 2: destination_lookup {'condition': '자연을 느낄 수 있는 실내 장소', 'search_mode': 'broad'}
+Observation 2: FOUND | mode=broad | places=롯데월드 아쿠아리움, 서울스카이
+도구 실행 횟수: 2
+도구 실행 한도: 2
+최종 status: success
+종료 이유: FOUND
+최종 응답: 자연을 느낄 수 있는 실내 장소로는 다음과 같은 곳이 있습니다:
+
+1. **롯데월드 아쿠아리움** - 다양한 해양 생물과 함께 자연을 느낄 수 있는 공간입니다.
+2. **서울스카이** - 높은 곳에서 서울의 전경을 감상하며 자연을 느낄 수 있는 실내 전망대입니다.
+
+이 두 곳 중에서 선택하시면 좋을 것 같습니다!
+
+[질문] 회원 전용 여행 장소를 찾아줘
+Action 1: destination_lookup {'condition': '회원 전용 여행 장소', 'search_mode': 'strict'}
+Observation 1: AUTH_ERROR | 회원 전용 데이터 접근 권한 없음
+도구 실행 횟수: 1
+도구 실행 한도: 2
+최종 status: handoff
+종료 이유: NON_RETRYABLE:AUTH_ERROR
+최종 응답: 인증 문제로 자동 검색을 계속할 수 없습니다. 담당자 확인이 필요합니다.
+
+[질문] 반려동물 동반 숙박 장소를 찾아줘
+Action 1: destination_lookup {'condition': '반려동물 동반 숙박', 'search_mode': 'strict'}
+Observation 1: NOT_FOUND | mode=strict | 정확히 일치하는 장소 없음 | retry_hint=핵심 조건 하나로 broad 재검색
+Action 2: destination_lookup {'condition': '숙박', 'search_mode': 'broad'}
+Observation 2: NOT_FOUND | mode=broad | 핵심 조건으로도 결과 없음
+도구 실행 횟수: 2
+도구 실행 한도: 2
+최종 status: fallback
+종료 이유: MAX_ATTEMPTS
+최종 응답: 자동 검색을 마칩니다. 조건을 확인하거나 담당자에게 문의해 주세요.
+```
+
+- 첫 질문: `strict` 실패 후 guard가 횟수 1을 기록하고, `1 < 2`이므로 `agent`로 돌려보낸다. 모델의 `broad` 검색 조건에 `실내`가 들어 있어 `FOUND`가 나왔다. guard는 횟수 2를 기록하고 `agent`로 보내며, 이번에는 도구를 막은 모델이 답변을 만든다. 도구 요청이 없고 최신 결과가 `FOUND`이므로 `finalize_success`가 그 답변을 `final_response`로 기록한다.
+- 두 번째 질문: `AUTH_ERROR`가 나오자 guard 다음 경로가 바로 `finalize_handoff`다. 모델에게 결과를 다시 보여 주지 않고, 고정된 Handoff 안내로 1회 만에 끝난다.
+- 세 번째 질문: 두 번 모두 `NOT_FOUND`이고 2회째에 `2 < 2`가 거짓이 되어 Fallback으로 끝난다. 모델이 다른 조건으로 세 번째 검색을 원하더라도 그래프가 더 진행시키지 않는다.
+
+**guard가 보장하지 않는 것**
+
+guard는 결과 코드와 횟수를 확인할 뿐, 최종 답변의 내용이 도구 결과에 근거하는지는 검사하지 않는다. 첫 질문에서 도구가 확인한 사실은 두 장소가 `실내` 키워드에 해당한다는 것뿐이다. 그런데 최종 응답은 서울스카이가 "자연을 느낄 수 있는" 장소라고 설명한다. 조용함이나 자연이라는 조건은 어떤 도구도 확인하지 않았으므로, 이 부분은 모델이 덧붙인 설명이다. 실행 횟수와 종료 경로를 코드로 강제하는 것과 답변의 사실성을 검증하는 것은 별개의 문제다.
+
+guard 함수는 모델 없이도 확인할 수 있다. 아래는 설명을 위해 추가한 예제로, 도구 요청과 `ToolMessage`를 직접 만든 상태에 `guard_tool_result`를 적용하고 `route_after_guard`가 고른 다음 노드를 출력한다. `guard_agent.py`를 import하면 그래프를 만들면서 `ChatOpenAI` 객체도 생성하므로 `OPENAI_API_KEY` 환경 변수가 있어야 하지만, 모델 API는 호출하지 않는다.
+
+```python
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from guard_agent import guard_tool_result, integrated_initial_state, route_after_guard
+
+
+def make_state(tool_content: str, attempts: int):
+    """도구 요청 1개와 그 결과 ToolMessage가 들어 있는 상태를 직접 만든다"""
+    state = integrated_initial_state("테스트 질문")
+    state["attempts"] = attempts
+    state["messages"] = [
+        HumanMessage("테스트 질문"),
+        AIMessage("", tool_calls=[{"name": "destination_lookup", "args": {}, "id": "call_1"}]),
+        ToolMessage(tool_content, tool_call_id="call_1"),
+    ]
+    return state
+
+
+cases = [
+    ("NOT_FOUND | mode=strict", 0),
+    ("NOT_FOUND | mode=broad", 1),
+    ("FOUND | mode=broad", 1),
+    ("AUTH_ERROR | 권한 없음", 0),
+    ("형식이 다른 결과", 0),
+]
+for content, attempts in cases:
+    state = make_state(content, attempts)
+    state.update(guard_tool_result(state))
+    print(f"{content!r}, 이전 {attempts}회 → attempts={state['attempts']}, "
+          f"latest_result={state['latest_result']}, 다음={route_after_guard(state)}")
+```
+
+직접 실행한 결과다.
+
+```text
+'NOT_FOUND | mode=strict', 이전 0회 → attempts=1, latest_result=NOT_FOUND, 다음=agent
+'NOT_FOUND | mode=broad', 이전 1회 → attempts=2, latest_result=NOT_FOUND, 다음=finalize_fallback
+'FOUND | mode=broad', 이전 1회 → attempts=2, latest_result=FOUND, 다음=agent
+'AUTH_ERROR | 권한 없음', 이전 0회 → attempts=1, latest_result=AUTH_ERROR, 다음=finalize_handoff
+'형식이 다른 결과', 이전 0회 → attempts=1, latest_result=NOT_RUN, 다음=finalize_fallback
+```
+
+마지막 줄처럼 결과 문자열이 약속한 형식(`코드 | ...`)이 아니면 `result_code_from_tool_message`가 `NOT_RUN`을 반환하고, 재시도 대상이 아니므로 Fallback으로 끝난다. 결과 코드를 문자열 맨 앞에 두는 도구 쪽 약속과 그것을 읽는 guard 쪽 코드가 함께 맞아야 규칙이 동작한다.
